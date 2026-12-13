@@ -1,13 +1,21 @@
-Db.Init();
+// عزل كامل: قاعدة مؤقتة مستقلة لكل تشغيل، لا تمس قاعدة البرنامج الحقيقية أبداً،
+// وتُنظَّف بعد الاختبار. إعادة التشغيل تُختبر داخل نفس التشغيل بمعرّفات متغيرات لا أرقام ثابتة.
+string testDir = Path.Combine(Path.GetTempPath(), "altajer-tests-" + Guid.NewGuid().ToString("N"));
+Db.Init(testDir);
+Console.WriteLine("TEST DB (temporary, isolated): " + Db.DbPath);
 int passed = 0, failed = 0;
 void Check(string name, bool ok) { Console.WriteLine((ok ? "PASS " : "FAIL ") + name); if (ok) passed++; else { failed++; Environment.ExitCode = 1; } }
 bool Throws(Action a) { try { a(); return false; } catch { return true; } }
-if (args.Contains("verify")) {
-  Check("persistence stock 203 after purchase return", Db.ScalarDec("SELECT qty FROM stock_balances WHERE item_id=1") == 203m);
-  Check("persistence audit rows", Db.Scalar("SELECT COUNT(*) FROM audit_log") > 5);
-  Console.WriteLine($"RESULT {passed} passed, {failed} failed");
-  return;
-}
+Check("default currency is Sudanese pound", Db.GetSetting("currency") == "جنيه سوداني");
+// ترحيل قاعدة قديمة: «د.ل» افتراضية بلا علامة اختيار -> جنيه سوداني
+Db.SetSetting("currency", "د.ل"); Db.Exec("DELETE FROM settings WHERE key='currency_user_set'");
+Db.Init(testDir);
+Check("legacy default د.ل migrated to جنيه سوداني", Db.GetSetting("currency") == "جنيه سوداني");
+// عملة اختارها المستخدم صراحة لا تُغيَّر
+Db.SetSetting("currency", "د.ل"); Db.SetSetting("currency_user_set", "1");
+Db.Init(testDir);
+Check("user-chosen د.ل preserved", Db.GetSetting("currency") == "د.ل");
+Db.SetSetting("currency", "جنيه سوداني");
 // الرصيد الافتتاحي صفر افتراضياً في التركيب الجديد
 Check("default cash opening is 0", Db.Cash().opening == 0m);
 Db.SetSetting("cash_opening", "1000"); // قيمة فعلية يدخلها المستخدم لسيناريو الاختبار
@@ -134,8 +142,53 @@ Check("rollback: no invoice, no stock change, no payment",
 Db.CurrentPerms = "pos,print";
 Check("cashier can pos not reports/settings", Db.Can("pos") && !Db.Can("reports") && !Db.Can("settings"));
 Db.CurrentPerms = "*";
-Db.SetSetting("currency", "د.ل"); Check("settings saved", Db.GetSetting("currency") == "د.ل");
+Db.SetSetting("currency", "جنيه سوداني"); Check("settings saved", Db.GetSetting("currency") == "جنيه سوداني");
 string bk = Path.Combine(Path.GetTempPath(), "altajer-test-backup.db");
 Db.Backup(bk); Check("backup file created", File.Exists(bk) && new FileInfo(bk).Length > 0);
+
+// ===== ملاحظات المراجعة الست: طرق دفع الفواتير، ربح بلا ضريبة، تكلفة مرتجع تاريخية =====
+string today = DateTime.Today.ToString("yyyy-MM-dd");
+decimal bank0 = Db.BankNet(), cash0 = Db.Cash().closing;
+var cardSale = Db.CreateInvoice("بيع", cust, null, new() { new(item2, "سكر", "قطعة", 1m, 1m, 10m, 0m) }, 0m, 0m, 10m, "", "بطاقة");
+Check("card sale: bank +10, treasury unchanged", Db.BankNet() == bank0 + 10m && Db.Cash().closing == cash0);
+Check("card sale payment method stored", Db.Table("SELECT method FROM payments WHERE ref=$0", cardSale.number).Rows[0][0].ToString() == "بطاقة");
+var chequeBuy = Db.CreateInvoice("شراء", null, sup, new() { new(item2, "سكر", "قطعة", 1m, 1m, 8m, 0m) }, 0m, 0m, 8m, "", "شيك");
+Check("cheque purchase: bank -8, treasury unchanged", Db.BankNet() == bank0 + 2m && Db.Cash().closing == cash0);
+var transferRet = Db.CreateInvoice("ترجيع", cust, null, new() { new(item2, "سكر", "قطعة", 1m, 1m, 10m, 0m) }, 0m, 0m, 10m, "", "تحويل");
+Check("transfer return: bank -10, treasury unchanged", Db.BankNet() == bank0 - 8m && Db.Cash().closing == cash0);
+Check("credit method with paid amount blocked", Throws(() =>
+    Db.CreateInvoice("بيع", cust, null, new() { new(item2, "سكر", "قطعة", 1m, 1m, 10m, 0m) }, 0m, 0m, 5m, "", "آجل")));
+Check("invalid pay method blocked", Throws(() =>
+    Db.CreateInvoice("بيع", cust, null, new() { new(item2, "سكر", "قطعة", 1m, 1m, 10m, 0m) }, 0m, 0m, 5m, "", "ذهب")));
+// ربح بلا ضريبة: بيع 100 + ضريبة 10، تكلفة 50 -> ربح 50 لا 60؛ مرتجع مماثل يلغي الربح والضريبة
+long item4 = Db.Insert("INSERT INTO items(code,name,base_unit,cost,price_retail) VALUES('4','ضريبة','قطعة',50,100)");
+Db.Exec("INSERT INTO stock_balances(item_id,warehouse_id,qty) VALUES($0,1,10)", item4);
+Db.SetSetting("tax_pct", "10");
+var profit0 = Db.Profit(today, today);
+Db.CreateInvoice("بيع", cust2, null, new() { new(item4, "ضريبة", "قطعة", 1m, 1m, 100m, 0m) }, 0m, 0m, 110m, "");
+var profit1 = Db.Profit(today, today);
+Check("profit excludes collected sales tax (gross +50 not +60)",
+    profit1.gross - profit0.gross == 50m && profit1.taxSales - profit0.taxSales == 10m
+    && profit1.salesExTax - profit0.salesExTax == 100m);
+Db.CreateInvoice("ترجيع", cust2, null, new() { new(item4, "ضريبة", "قطعة", 1m, 1m, 100m, 0m) }, 0m, 0m, 110m, "");
+var profit2 = Db.Profit(today, today);
+Check("return tax handled compatibly (gross back, taxReturns +10)",
+    profit2.gross == profit0.gross && profit2.taxReturns - profit0.taxReturns == 10m);
+Db.SetSetting("tax_pct", "0");
+// تكلفة مرتجع تاريخية: بيع بتكلفة 50 ثم تغيّرت التكلفة إلى 80، المرتجع يستعيد 50
+Db.Exec("UPDATE items SET cost=80 WHERE id=$0", item4);
+var histRet = Db.CreateInvoice("ترجيع", cust2, null, new() { new(item4, "ضريبة", "قطعة", 1m, 1m, 100m, 0m) }, 0m, 0m, 0m, "");
+Check("sale return cost is historical 50 not current 80",
+    Db.ScalarDec("SELECT cost_total FROM invoices WHERE number=$0", histRet.number) == 50m);
+// إعادة تشغيل على نفس القاعدة المؤقتة بمعرّفات متغيرة
+decimal stockItemBefore = Db.ScalarDec("SELECT qty FROM stock_balances WHERE item_id=$0", item);
+decimal custBalBefore = Db.CustBalance(cust);
+Db.Close(); Db.Init(testDir);
+Check("restart persistence (stock + customer balance, variable ids)",
+    Db.ScalarDec("SELECT qty FROM stock_balances WHERE item_id=$0", item) == stockItemBefore
+    && Db.CustBalance(cust) == custBalBefore);
+Db.Close();
+try { Directory.Delete(testDir, true); } catch { }
+Check("temporary test database cleaned up", !Directory.Exists(testDir));
 Console.WriteLine($"RESULT {passed} passed, {failed} failed");
 Console.WriteLine("ALL DONE");

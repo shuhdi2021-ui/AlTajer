@@ -224,7 +224,7 @@ record UnitItem(string Unit, decimal Pack, decimal Price) { public override stri
 class InvoiceForm : Form
 {
     string kind; List<Db.Line> lines = new();
-    ComboBox party, item, unit; TextBox qty, price, ldisc, disc, dpct, paid, notes;
+    ComboBox party, item, unit, payMethod; TextBox qty, price, ldisc, disc, dpct, paid, notes;
     Label totals; DataGridView grid;
     public InvoiceForm(string kind)
     {
@@ -245,6 +245,7 @@ class InvoiceForm : Form
         unit.SelectedIndexChanged += (s, e) => UnitPrice();
         qty = Lay.Tb("1"); price = Lay.Tb("0"); ldisc = Lay.Tb("0");
         disc = Lay.Tb("0"); dpct = Lay.Tb("0"); paid = Lay.Tb("0"); notes = Lay.Tb();
+        payMethod = Lay.Cb(new[] { "نقدي", "بطاقة", "شيك", "تحويل", "آجل" }); payMethod.SelectedIndex = 0;
         foreach (var t in new[] { disc, dpct, paid }) t.TextChanged += (s, e) => Calc();
 
         var split = new SplitContainer { Dock = DockStyle.Fill, RightToLeft = RightToLeft.No };
@@ -255,7 +256,7 @@ class InvoiceForm : Form
         right.Controls.Add(Lay.WithSide(Lay.Fields(
             (kind == "شراء" ? "المورد" : "العميل", party), ("الصنف", item), ("الوحدة", unit),
             ("الكمية", qty), ("السعر", price), ("خصم السطر ثابت", ldisc),
-            ("خصم الفاتورة ثابت", disc), ("خصم %", dpct), ("المدفوع", paid), ("البيان", notes)), Lay.SideButtons(
+            ("خصم الفاتورة ثابت", disc), ("خصم %", dpct), ("المدفوع", paid), ("طريقة الدفع", payMethod), ("البيان", notes)), Lay.SideButtons(
             ("➕ إضافة سطر", (s, e) =>
             {
                 if (item.SelectedItem is ComboItem ci && unit.SelectedItem is UnitItem ui)
@@ -311,7 +312,7 @@ class InvoiceForm : Form
         {
             long? pid = party.SelectedItem is ComboItem ci ? ci.Id : null;
             var r = Db.CreateInvoice(kind, kind == "شراء" ? null : pid, kind == "شراء" ? pid : null,
-                lines, Ui.NumD(disc), Ui.NumD(dpct), Ui.NumD(paid), notes.Text);
+                lines, Ui.NumD(disc), Ui.NumD(dpct), Ui.NumD(paid), notes.Text, payMethod.Text);
             MessageBox.Show($"تم ترحيل الفاتورة {r.number}\n" + (r.tax > 0 ? $"الضريبة {r.tax:0.000}\n" : "") + $"الصافي {r.net:0.000} — المتبقي {r.remaining:0.000} ✔");
             lines.Clear(); Calc();
         }
@@ -322,7 +323,7 @@ class InvoiceForm : Form
 class PosForm : Form
 {
     string kind; List<Db.Line> lines = new(); List<Db.Line> suspended;
-    ComboBox item; TextBox barcode, dpct, paid;
+    ComboBox item, payMethod; TextBox barcode, dpct, paid;
     Label totalLbl, netLbl, remLbl, msg; DataGridView grid;
     public PosForm(string kind)
     {
@@ -361,6 +362,7 @@ class PosForm : Form
             denoms.Controls.Add(b);
         }
         paid = new TextBox { Text = "0", Width = 260 }; paid.TextChanged += (s, e) => Calc();
+        payMethod = Lay.Cb(new[] { "نقدي", "بطاقة", "شيك", "تحويل" }); payMethod.SelectedIndex = 0; payMethod.Width = 260;
         remLbl = BigLabel(Color.Blue, Color.White);
         var save = new Button { Text = "ترحيل F5 / طباعة حرارية", Width = 260, Height = 56, BackColor = Color.FromArgb(31, 168, 74), ForeColor = Color.White };
         save.Click += (s, e) => Save();
@@ -370,6 +372,7 @@ class PosForm : Form
             new Label { Text = "الخصم % F7", AutoSize = true }, dpct,
             new Label { Text = "الصافي", AutoSize = true }, netLbl, denoms,
             new Label { Text = "المدفوع F4", AutoSize = true }, paid,
+            new Label { Text = "طريقة الدفع", AutoSize = true }, payMethod,
             new Label { Text = "المتبقي", AutoSize = true }, remLbl, save
         });
 
@@ -445,7 +448,7 @@ class PosForm : Form
             decimal net = decimal.Parse(netLbl.Text);
             // المدفوع في نقطة البيع مبلغ مُستلم من الزبون والفرق باقٍ يُرد له، فالمُرحَّل لا يتجاوز الصافي
             decimal pay = kind == "ترجيع" ? net : Math.Min(Ui.NumD(paid) == 0 ? net : Ui.NumD(paid), net);
-            var r = Db.CreateInvoice(kind, cashId, null, lines, 0m, Ui.NumD(dpct), pay, "");
+            var r = Db.CreateInvoice(kind, cashId, null, lines, 0m, Ui.NumD(dpct), pay, "", payMethod.Text);
             msg.Text = $"تم الترحيل {r.number} — الصافي {r.net:0.000} ✔";
             Ui.PrintText(kind == "ترجيع" ? "إيصال ارتجاع" : "إيصال بيع",
                 $"رقم الفاتورة {r.number}\n" +
@@ -526,15 +529,16 @@ class ReportForm : Form
         decimal expBank = Db.SumDec("SELECT amount FROM expenses WHERE method IN('بطاقة','شيك','تحويل') AND doc_date BETWEEN $0 AND $1", f, t);
         decimal expCredit = Db.SumDec("SELECT amount FROM expenses WHERE method='آجل' AND doc_date BETWEEN $0 AND $1", f, t);
         decimal taxTotal = Db.SumDec("SELECT tax_amount FROM invoices WHERE doc_date BETWEEN $0 AND $1", f, t);
-        decimal gross = (sales - returns) - (salesCost - retCost);
-        decimal net = gross - exp;
+        var profit = Db.Profit(f, t); // الربح بلا ضريبة مبيعات محصلة
+        decimal gross = profit.gross;
+        decimal net = profit.net;
         var cash = Db.Cash(f, t);
         var dt = new DataTable(); dt.Columns.Add("نوع_الحركة"); dt.Columns.Add("القيمة");
         void Row(string k, decimal v) => dt.Rows.Add(k, v.ToString("0.000"));
         Row("مبيعات", sales); Row("مرتجعات مبيعات", returns);
         Row("مشتريات", Sum("شراء")); Row("مرتجع مشتريات", Sum("إرجاع شراء"));
         Row("مصروفات نقدية", expCash); Row("مصروفات بنكية", expBank); Row("مصروفات آجلة", expCredit);
-        Row("إجمالي الضريبة", taxTotal); Row("صافي الحركة البنكية", Db.BankNet(f, t));
+        Row("إجمالي الضريبة", taxTotal); Row("ضريبة مبيعات محصلة (ليست إيراداً)", profit.taxSales); Row("ضريبة مرتجعات", profit.taxReturns); Row("صافي الحركة البنكية", Db.BankNet(f, t));
         Row("مجمل الربح", gross); Row("صافي الربح", net);
         Row("خزينة أول مدة", cash.opening); Row("صافي حركة النقدية", cash.movement);
         Row("خزينة آخر مدة", cash.closing);

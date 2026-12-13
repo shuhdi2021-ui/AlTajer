@@ -8,14 +8,18 @@ public static class Db
     public static string DbPath = Path.Combine(DirPath, "altajer.db");
     static SqliteConnection conn;
 
-    public static void Init()
+    // overrideDir للاختبارات فقط: قاعدة مؤقتة مستقلة تماماً عن قاعدة البرنامج الحقيقية،
+    // وبلا ترحيل أي قاعدة قديمة إليها.
+    public static void Init(string overrideDir = null)
     {
+        if (overrideDir != null) { DirPath = overrideDir; DbPath = Path.Combine(DirPath, "altajer.db"); }
+        try { conn?.Close(); } catch { }
         Directory.CreateDirectory(DirPath);
         // ترحيل قاعدة النسخة التجريبية إن وجدت بجانب البرنامج ولم توجد قاعدة بيانات بعد
         var oldDb = Path.Combine(AppContext.BaseDirectory, "delphi.db");
         var prevDir = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "Delphi", "delphi.db");
-        if (!File.Exists(DbPath) && File.Exists(prevDir)) File.Copy(prevDir, DbPath);
-        else if (!File.Exists(DbPath) && File.Exists(oldDb)) File.Copy(oldDb, DbPath);
+        if (overrideDir == null && !File.Exists(DbPath) && File.Exists(prevDir)) File.Copy(prevDir, DbPath);
+        else if (overrideDir == null && !File.Exists(DbPath) && File.Exists(oldDb)) File.Copy(oldDb, DbPath);
         conn = new SqliteConnection($"Data Source={DbPath}");
         conn.Open();
         Exec(Schema);
@@ -31,10 +35,22 @@ public static class Db
         foreach (var col in new[] { "tax_amount REAL DEFAULT 0", "tax_pct_applied REAL DEFAULT 0" })
         { try { Exec($"ALTER TABLE invoices ADD COLUMN {col}"); } catch { } }
         foreach (var kv in new Dictionary<string,string>{
-            ["company_name"]="منظومة التاجر للمبيعات والمخزون والحسابات",["currency"]="د.ل",
+            ["company_name"]="منظومة التاجر للمبيعات والمخزون والحسابات",["currency"]="جنيه سوداني",
             ["tax_pct"]="0",["invoice_prefix"]="97",["thermal_printer"]="",["a4_printer"]="",
             ["company_phone"]="",["company_address"]=""})
             Exec("INSERT OR IGNORE INTO settings(key,value) VALUES($0,$1)", kv.Key, kv.Value);
+        // ترحيل العملة: «د.ل» كانت الافتراضي القديم، فتُستبدل بالجنيه السوداني فقط إن لم
+        // يخترها المستخدم صراحة (علامة currency_user_set تُكتب عند حفظ الإعدادات بقيمة مختلفة).
+        // قواعد قديمة اختار صاحبها «د.ل» قبل وجود العلامة لا يمكن تمييزها من الافتراضي فتُرحَّل،
+        // ويمكنه إعادة إدخالها وحفظها فتثبت بعدها.
+        if (GetSetting("currency") == "د.ل" && GetSetting("currency_user_set") != "1")
+            SetSetting("currency", "جنيه سوداني");
+    }
+    public static void Close()
+    {
+        try { conn?.Close(); } catch { }
+        conn = null;
+        SqliteConnection.ClearAllPools();
     }
     public static void Exec(string sql, params object[] args)
     {
@@ -246,11 +262,30 @@ public static class Db
           - SumDec($"SELECT amount FROM expenses WHERE method IN('بطاقة','شيك','تحويل'){cond}", a));
     }
 
+    // الربح بلا ضريبة: إيراد البيع = الصافي − ضريبة المبيعات المحصلة (ليست إيراداً)،
+    // والمرتجعات تُخصم بصافيها بعد إخراج ضريبتها بالمثل، فلا تدخل الضريبة في الربح أبداً.
+    public static (decimal salesExTax, decimal returnsExTax, decimal taxSales, decimal taxReturns,
+        decimal gross, decimal expenses, decimal net) Profit(string from, string to)
+    {
+        decimal Sum(string kinds, string col) => SumDec(
+            $"SELECT {col} FROM invoices WHERE kind IN({kinds}) AND doc_date BETWEEN $0 AND $1", from, to);
+        decimal salesNet = Sum("'بيع','نقطة بيع'", "net"), taxSales = Sum("'بيع','نقطة بيع'", "tax_amount");
+        decimal retNet = Sum("'ترجيع'", "net"), taxReturns = Sum("'ترجيع'", "tax_amount");
+        decimal salesCost = Sum("'بيع','نقطة بيع'", "cost_total"), retCost = Sum("'ترجيع'", "cost_total");
+        decimal salesEx = Money(salesNet - taxSales), retEx = Money(retNet - taxReturns);
+        decimal gross = Money((salesEx - retEx) - (salesCost - retCost));
+        decimal exp = SumDec("SELECT amount FROM expenses WHERE doc_date BETWEEN $0 AND $1", from, to);
+        return (salesEx, retEx, taxSales, taxReturns, gross, exp, Money(gross - exp));
+    }
+
     public record Line(long ItemId, string Name, string Unit, decimal Pack, decimal Qty, decimal Price, decimal LineDiscount);
     public static (string number, decimal net, decimal remaining, decimal tax) CreateInvoice(
         string kind, long? custId, long? supId, List<Line> lines,
-        decimal discount, decimal discountPct, decimal paid, string notes)
+        decimal discount, decimal discountPct, decimal paid, string notes, string payMethod = "نقدي")
     {
+        if (!PayMethods.Contains(payMethod)) throw new Exception("طريقة الدفع غير صحيحة");
+        if (payMethod == "آجل" && paid != 0)
+            throw new Exception("الدفع الآجل يعني بلا مدفوع الآن؛ اجعل المدفوع صفراً أو اختر طريقة دفع أخرى");
         var calc = CalcInvoice(lines, discount, discountPct, paid);
         // تجميع الأسطر المكررة قبل فحص المخزون
         if (kind == "بيع" || kind == "نقطة بيع" || kind == "إرجاع شراء")
@@ -278,6 +313,17 @@ public static class Db
         foreach (var l in lines)
         {
             decimal cost = ScalarDec("SELECT cost FROM items WHERE id=$0", l.ItemId);
+            if (kind == "ترجيع")
+            {
+                // تكلفة مرتجع البيع تاريخية: من أحدث سطر بيع أصلي لنفس الصنف (ولنفس العميل إن وجد)
+                // كما خُزّنت وقت البيع في invoice_lines.cost، لا التكلفة الحالية وحدها.
+                // إن لم يوجد بيع أصلي (بيانات قديمة) نرجع للتكلفة الحالية.
+                var orig = Table(@"SELECT il.cost FROM invoice_lines il JOIN invoices i ON i.id=il.invoice_id
+                    WHERE il.item_id=$0 AND i.kind IN('بيع','نقطة بيع')
+                    AND ($1 IS NULL OR i.customer_id=$1) ORDER BY i.id DESC, il.id DESC LIMIT 1",
+                    l.ItemId, custId);
+                if (orig.Rows.Count > 0) cost = Dec(orig.Rows[0][0]);
+            }
             Exec(@"INSERT INTO invoice_lines(invoice_id,item_id,unit,pack_qty,qty,price,line_discount,value,cost)
                    VALUES($0,$1,$2,$3,$4,$5,$6,$7,$8)",
                 invId, l.ItemId, l.Unit, l.Pack, l.Qty, l.Price, l.LineDiscount,
@@ -311,8 +357,8 @@ public static class Db
         {
             string dir = kind is "بيع" or "نقطة بيع" or "إرجاع شراء" ? "قبض" : "صرف";
             string acct = custId != null ? "عميل" : supId != null ? "مورد" : "خزينة";
-            Exec("INSERT INTO payments(account_kind,account_id,amount,method,doc_date,ref,direction) VALUES($0,$1,$2,'نقدي',$3,$4,$5)",
-                acct, custId ?? supId, paid, today, number, dir);
+            Exec("INSERT INTO payments(account_kind,account_id,amount,method,doc_date,ref,direction) VALUES($0,$1,$2,$3,$4,$5,$6)",
+                acct, custId ?? supId, paid, payMethod, today, number, dir);
         }
         Audit("فاتورة " + kind, number);
         Exec("COMMIT");

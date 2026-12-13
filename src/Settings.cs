@@ -48,6 +48,8 @@ class SettingsForm : Form
                 { MessageBox.Show("نسبة الضريبة يجب أن تكون بين 0 و 100، و0 تعني بلا ضريبة"); return; }
                 if (!decimal.TryParse(boxes["cash_opening"].Text, out var co) || co < 0)
                 { MessageBox.Show("المبلغ الموجود في الخزينة عند البدء يجب أن يكون صفراً أو أكثر"); return; }
+                if (boxes["currency"].Text != Db.GetSetting("currency"))
+                    Db.SetSetting("currency_user_set", "1"); // اختيار صريح لا يُرحَّل لاحقاً
                 foreach (var kv in boxes) Db.SetSetting(kv.Key, kv.Value.Text);
                 Db.Audit("تعديل الإعدادات", "");
                 MessageBox.Show("تم حفظ الإعدادات وتطبيقها ✔");
