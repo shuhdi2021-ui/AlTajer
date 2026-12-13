@@ -76,6 +76,8 @@ static class Ui
         : ex.Message.Contains("UNIQUE") ? "هذه البيانات موجودة مسبقاً، تحقق من التكرار"
         : "حدث خطأ غير متوقع، لم تُحفظ بيانات ناقصة. أعد المحاولة";
     public static double Num(TextBox t) => double.TryParse(t.Text, out var v) ? v : 0;
+    public static decimal NumD(TextBox t) => decimal.TryParse(t.Text,
+        System.Globalization.NumberStyles.Any, System.Globalization.CultureInfo.InvariantCulture, out var v) ? v : 0m;
     public static void PrintText(string title, string body, bool thermal)
     {
         var doc = new PrintDocument();

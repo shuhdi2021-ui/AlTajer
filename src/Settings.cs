@@ -44,6 +44,10 @@ class SettingsForm : Form
         top.Controls.Add(Lay.WithSide(Lay.Fields(fields.Select(f => (f.Item2, (Control)boxes[f.Item1])).ToArray()), Lay.SideButtons(
             ("💾 حفظ الإعدادات", (s, e) =>
             {
+                if (!decimal.TryParse(boxes["tax_pct"].Text, out var tp) || tp < 0 || tp > 100)
+                { MessageBox.Show("نسبة الضريبة يجب أن تكون بين 0 و 100، و0 تعني بلا ضريبة"); return; }
+                if (!decimal.TryParse(boxes["cash_opening"].Text, out var co) || co < 0)
+                { MessageBox.Show("المبلغ الموجود في الخزينة عند البدء يجب أن يكون صفراً أو أكثر"); return; }
                 foreach (var kv in boxes) Db.SetSetting(kv.Key, kv.Value.Text);
                 Db.Audit("تعديل الإعدادات", "");
                 MessageBox.Show("تم حفظ الإعدادات وتطبيقها ✔");
@@ -159,13 +163,13 @@ class VoucherForm : Form
         {
             if (party.SelectedItem is not ComboItem ci) return;
             bool receipt = kind.Text.StartsWith("سند قبض");
-            Db.Insert(@"INSERT INTO payments(account_kind,account_id,amount,method,doc_date,ref,direction)
-                VALUES($0,$1,$2,$3,$4,$5,$6)",
-                receipt ? "عميل" : "مورد", ci.Id, Ui.Num(amount), method.Text,
-                DateTime.Today.ToString("yyyy-MM-dd"),
-                (receipt ? "سند قبض " : "سند صرف ") + notes.Text, receipt ? "قبض" : "صرف");
-            Db.Audit(kind.Text, ci.Text + " " + amount.Text);
-            MessageBox.Show("تم حفظ السند ✔"); LoadGrid();
+            try
+            {
+                Db.AddVoucher(receipt ? "عميل" : "مورد", ci.Id, Ui.NumD(amount), method.Text,
+                    receipt ? "قبض" : "صرف", notes.Text);
+                MessageBox.Show("تم حفظ السند ✔"); LoadGrid();
+            }
+            catch (Exception ex) { MessageBox.Show(Ui.Err(ex), "التاجر", MessageBoxButtons.OK, MessageBoxIcon.Warning); }
         }))));
         grid = Ui.Grid(0, 0, 100, 100); grid.Dock = DockStyle.Fill;
         Controls.Add(grid); Controls.Add(top);

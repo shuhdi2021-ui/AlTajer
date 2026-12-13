@@ -23,10 +23,13 @@ public static class Db
         Exec("INSERT OR IGNORE INTO warehouses(name) VALUES('مخزن 1')");
         Exec("INSERT OR IGNORE INTO item_groups(name) VALUES('مواد غذائية')");
         Exec("INSERT INTO customers(name,type) SELECT 'عميل نقدي','قطاعي' WHERE NOT EXISTS(SELECT 1 FROM customers WHERE name='عميل نقدي')");
-        Exec("INSERT OR IGNORE INTO settings(key,value) VALUES('cash_opening','1000')");
+        Exec("INSERT OR IGNORE INTO settings(key,value) VALUES('cash_opening','0')");
         foreach (var col in new[] { "permissions TEXT DEFAULT ''", "active INTEGER DEFAULT 1" })
         { try { Exec($"ALTER TABLE users ADD COLUMN {col}"); } catch { } }
         Exec("UPDATE users SET role='المدير العام',permissions='*',active=1 WHERE name='مدير'");
+        // أعمدة الضريبة (ترحيل آمن: الفواتير القديمة ضريبتها صفر)
+        foreach (var col in new[] { "tax_amount REAL DEFAULT 0", "tax_pct_applied REAL DEFAULT 0" })
+        { try { Exec($"ALTER TABLE invoices ADD COLUMN {col}"); } catch { } }
         foreach (var kv in new Dictionary<string,string>{
             ["company_name"]="منظومة التاجر للمبيعات والمخزون والحسابات",["currency"]="د.ل",
             ["tax_pct"]="0",["invoice_prefix"]="97",["thermal_printer"]="",["a4_printer"]="",
@@ -36,7 +39,8 @@ public static class Db
     public static void Exec(string sql, params object[] args)
     {
         using var cmd = conn.CreateCommand(); cmd.CommandText = sql;
-        for (int i = 0; i < args.Length; i++) cmd.Parameters.AddWithValue("$" + i, args[i] ?? DBNull.Value);
+        for (int i = 0; i < args.Length; i++)
+            cmd.Parameters.AddWithValue("$" + i, args[i] is decimal d ? (double)Money(d) : args[i] ?? DBNull.Value);
         cmd.ExecuteNonQuery();
     }
     public static long Insert(string sql, params object[] args)
@@ -52,6 +56,87 @@ public static class Db
         return v == null || v is DBNull ? 0 : Convert.ToDouble(v);
     }
     public static long ScalarLong(string sql, params object[] args) => (long)Scalar(sql, args);
+    // ===== الأساس المحاسبي: decimal دقيق، تقريب 3 خانات (أجزاء الألف) =====
+    // التخزين يبقى REAL حفاظاً على البيانات القديمة، لكن كل حساب في C# بـ decimal
+    // ويُقرَّب لثلاث خانات عند الحفظ والقراءة، والجمع يتم في C# لا بـ SUM في SQL.
+    public static decimal Money(decimal v) => Math.Round(v, 3, MidpointRounding.AwayFromZero);
+    public static decimal Dec(object v) => v == null || v is DBNull ? 0m
+        : Money(Convert.ToDecimal(v, System.Globalization.CultureInfo.InvariantCulture));
+    public static decimal ScalarDec(string sql, params object[] args)
+    {
+        using var cmd = conn.CreateCommand(); cmd.CommandText = sql;
+        for (int i = 0; i < args.Length; i++) cmd.Parameters.AddWithValue("$" + i, args[i] ?? DBNull.Value);
+        return Dec(cmd.ExecuteScalar());
+    }
+    // جمع decimal صفاً صفاً (لا SUM في SQL) لتجنب أخطاء floating point التراكمية
+    public static decimal SumDec(string sql, params object[] args)
+    {
+        decimal total = 0m;
+        foreach (DataRow r in Table(sql, args).Rows) total += Dec(r[0]);
+        return Money(total);
+    }
+    public static decimal TaxPct()
+    {
+        var v = GetSetting("tax_pct");
+        return decimal.TryParse(v, System.Globalization.NumberStyles.Any,
+            System.Globalization.CultureInfo.InvariantCulture, out var d) && d > 0 ? d : 0m;
+    }
+    // الدالة المركزية الوحيدة لحساب الفاتورة في كل الشاشات والتقارير:
+    // الإجمالي = مجموع(الكمية×السعر − خصم السطر)؛ بعد الخصم = (الإجمالي − خصم ثابت)×(1 − خصم%/100)
+    // الضريبة = بعد الخصم × نسبة الضريبة% (فقط إن كانت النسبة > 0 في الإعدادات)
+    // الصافي = بعد الخصم + الضريبة؛ المتبقي = الصافي − المدفوع
+    public record InvoiceCalc(decimal Total, decimal AfterDiscount, decimal TaxPctApplied,
+        decimal TaxAmount, decimal Net, decimal Remaining);
+    public static InvoiceCalc CalcInvoice(List<Line> lines, decimal discount, decimal discountPct,
+        decimal paid, decimal? taxPct = null)
+    {
+        if (lines.Count == 0) throw new Exception("فاتورة بلا أصناف");
+        if (discount < 0 || discountPct < 0 || discountPct > 100 || paid < 0)
+            throw new Exception("قيم الخصم أو المدفوع غير صحيحة");
+        decimal total = 0m;
+        foreach (var l in lines)
+        {
+            if (l.Qty <= 0 || l.Pack <= 0 || l.Price < 0 || l.LineDiscount < 0
+                || l.LineDiscount > Money(l.Qty * l.Price))
+                throw new Exception("كمية أو سعر أو خصم سطر غير صحيح في سطر: " + l.Name);
+            total += Money(l.Qty * l.Price) - l.LineDiscount;
+        }
+        total = Money(total);
+        if (discount > total)
+            throw new Exception($"الخصم الثابت ({discount:0.000}) أكبر من إجمالي الفاتورة ({total:0.000})");
+        decimal after = Money((total - discount) * (1m - discountPct / 100m));
+        decimal tp = taxPct ?? TaxPct();
+        if (tp < 0 || tp > 100) throw new Exception("نسبة الضريبة غير صحيحة");
+        decimal tax = Money(after * tp / 100m);
+        decimal net = Money(after + tax);
+        if (paid > net)
+            throw new Exception($"المدفوع ({paid:0.000}) أكبر من صافي الفاتورة ({net:0.000})، لا تُقبل دفعة زائدة");
+        return new InvoiceCalc(total, after, tp, tax, net, Money(net - paid));
+    }
+    static readonly string[] PayMethods = { "نقدي", "آجل", "بطاقة", "شيك", "تحويل" };
+    public static long AddExpense(string type, decimal amount, string method, string date, string notes)
+    {
+        if (amount <= 0) throw new Exception("مبلغ المصروف يجب أن يكون أكبر من صفر");
+        if (!PayMethods.Contains(method)) throw new Exception("طريقة دفع المصروف غير صحيحة");
+        long id = Insert("INSERT INTO expenses(exp_type,amount,method,doc_date,notes) VALUES($0,$1,$2,$3,$4)",
+            type, Money(amount), method, date, notes);
+        Audit("مصروف " + method, type + " " + Money(amount).ToString("0.000"));
+        return id;
+    }
+    public static long AddVoucher(string accountKind, long accountId, decimal amount, string method,
+        string direction, string notes)
+    {
+        if (amount <= 0) throw new Exception("مبلغ السند يجب أن يكون أكبر من صفر");
+        if (accountKind != "عميل" && accountKind != "مورد") throw new Exception("حساب السند غير صحيح");
+        if (direction != "قبض" && direction != "صرف") throw new Exception("اتجاه السند غير صحيح");
+        if (!PayMethods.Contains(method) || method == "آجل") throw new Exception("طريقة دفع السند غير صحيحة");
+        string refNo = (direction == "قبض" ? "سند قبض " : "سند صرف ") + notes;
+        long id = Insert(@"INSERT INTO payments(account_kind,account_id,amount,method,doc_date,ref,direction)
+            VALUES($0,$1,$2,$3,$4,$5,$6)", accountKind, accountId, Money(amount), method,
+            DateTime.Today.ToString("yyyy-MM-dd"), refNo, direction);
+        Audit(refNo, accountKind + " " + Money(amount).ToString("0.000"));
+        return id;
+    }
     public static DataTable Table(string sql, params object[] args)
     {
         using var cmd = conn.CreateCommand(); cmd.CommandText = sql;
@@ -67,67 +152,118 @@ public static class Db
         }
         return dt;
     }
-    public static void AdjustStock(long item, double qty, string kind, string refNo)
+    public static void AdjustStock(long item, decimal qty, string kind, string refNo)
     {
         Exec(@"INSERT INTO stock_balances(item_id,warehouse_id,qty) VALUES($0,1,$1)
-               ON CONFLICT(item_id,warehouse_id) DO UPDATE SET qty=qty+excluded.qty", item, qty);
+               ON CONFLICT(item_id,warehouse_id) DO UPDATE SET qty=qty+excluded.qty", item, Money(qty));
         Exec("INSERT INTO stock_movements(item_id,warehouse_id,qty,kind,ref,doc_date) VALUES($0,1,$1,$2,$3,$4)",
-            item, qty, kind, refNo, DateTime.Today.ToString("yyyy-MM-dd"));
+            item, Money(qty), kind, refNo, DateTime.Today.ToString("yyyy-MM-dd"));
     }
-    public static double CustBalance(long id) =>
-        Scalar("SELECT opening_balance FROM customers WHERE id=$0", id)
-        + Scalar("SELECT COALESCE(SUM(remaining),0) FROM invoices WHERE customer_id=$0 AND kind IN('بيع','نقطة بيع')", id)
-        - Scalar("SELECT COALESCE(SUM(remaining),0) FROM invoices WHERE customer_id=$0 AND kind='ترجيع'", id)
-        - Scalar("SELECT COALESCE(SUM(amount),0) FROM payments WHERE account_kind='عميل' AND account_id=$0 AND ref LIKE 'سند%'", id);
-    public static double SupBalance(long id) =>
-        Scalar("SELECT opening_balance FROM suppliers WHERE id=$0", id)
-        + Scalar("SELECT COALESCE(SUM(remaining),0) FROM invoices WHERE supplier_id=$0 AND kind='شراء'", id)
-        - Scalar("SELECT COALESCE(SUM(remaining),0) FROM invoices WHERE supplier_id=$0 AND kind='إرجاع شراء'", id)
-        - Scalar("SELECT COALESCE(SUM(amount),0) FROM payments WHERE account_kind='مورد' AND account_id=$0 AND ref LIKE 'سند%'", id);
-    public static (double opening, double receipts, double payments, double expCash, double movement, double closing) Cash()
+    // رصيد العميل = افتتاحي + متبقي فواتير البيع − متبقي المرتجعات − سندات القبض
+    // دفعات الفواتير لا تُحتسب ثانية: أثرها داخل «المتبقي» أصلاً، والسندات فقط (ref يبدأ بسند)
+    public static decimal CustBalance(long id) => Money(
+        ScalarDec("SELECT opening_balance FROM customers WHERE id=$0", id)
+        + SumDec("SELECT remaining FROM invoices WHERE customer_id=$0 AND kind IN('بيع','نقطة بيع')", id)
+        - SumDec("SELECT remaining FROM invoices WHERE customer_id=$0 AND kind='ترجيع'", id)
+        - SumDec("SELECT amount FROM payments WHERE account_kind='عميل' AND account_id=$0 AND ref LIKE 'سند%' AND direction='قبض'", id)
+        + SumDec("SELECT amount FROM payments WHERE account_kind='عميل' AND account_id=$0 AND ref LIKE 'سند%' AND direction='صرف'", id));
+    // رصيد المورد = افتتاحي + متبقي فواتير الشراء − متبقي إرجاع الشراء − سندات الصرف
+    public static decimal SupBalance(long id) => Money(
+        ScalarDec("SELECT opening_balance FROM suppliers WHERE id=$0", id)
+        + SumDec("SELECT remaining FROM invoices WHERE supplier_id=$0 AND kind='شراء'", id)
+        - SumDec("SELECT remaining FROM invoices WHERE supplier_id=$0 AND kind='إرجاع شراء'", id)
+        - SumDec("SELECT amount FROM payments WHERE account_kind='مورد' AND account_id=$0 AND ref LIKE 'سند%' AND direction='صرف'", id)
+        + SumDec("SELECT amount FROM payments WHERE account_kind='مورد' AND account_id=$0 AND ref LIKE 'سند%' AND direction='قبض'", id));
+    // كشف حساب تفصيلي: مجموع حركاته = الرصيد بالضبط
+    public static List<(string date, string desc, decimal debit, decimal credit, decimal balance)>
+        Statement(string accountKind, long id)
     {
-        double open = Scalar("SELECT CAST(value AS REAL) FROM settings WHERE key='cash_opening'");
-        double rec = Scalar("SELECT COALESCE(SUM(amount),0) FROM payments WHERE method='نقدي' AND direction='قبض'");
-        double pay = Scalar("SELECT COALESCE(SUM(amount),0) FROM payments WHERE method='نقدي' AND direction='صرف'");
-        double exp = Scalar("SELECT COALESCE(SUM(amount),0) FROM expenses WHERE method='نقدي'");
-        double move = rec - pay - exp;
-        return (open, rec, pay, exp, move, open + move);
+        var rows = new List<(string, string, decimal, decimal, decimal)>();
+        decimal bal = accountKind == "عميل"
+            ? ScalarDec("SELECT opening_balance FROM customers WHERE id=$0", id)
+            : ScalarDec("SELECT opening_balance FROM suppliers WHERE id=$0", id);
+        rows.Add(("", "رصيد افتتاحي", bal > 0 ? bal : 0m, bal < 0 ? -bal : 0m, bal));
+        string col = accountKind == "عميل" ? "customer_id" : "supplier_id";
+        var inv = Table($"SELECT doc_date,number,kind,remaining FROM invoices WHERE {col}=$0 ORDER BY doc_date,id", id);
+        foreach (DataRow r in inv.Rows)
+        {
+            decimal rem = Dec(r["remaining"]); string kind = r["kind"].ToString();
+            bool debit = kind is "بيع" or "نقطة بيع" or "شراء";
+            bal = Money(bal + (debit ? rem : -rem));
+            rows.Add((r["doc_date"].ToString(), kind + " " + r["number"],
+                debit ? rem : 0m, debit ? 0m : rem, bal));
+        }
+        var vch = Table(@"SELECT doc_date,ref,amount,direction FROM payments
+            WHERE account_kind=$0 AND account_id=$1 AND ref LIKE 'سند%' ORDER BY doc_date,id", accountKind, id);
+        foreach (DataRow r in vch.Rows)
+        {
+            decimal amt = Dec(r["amount"]);
+            // قبض من عميل / صرف لمورد ينقّص الرصيد، والعكس يزيده
+            bool reduces = (accountKind == "عميل") == (r["direction"].ToString() == "قبض");
+            bal = Money(bal + (reduces ? -amt : amt));
+            rows.Add((r["doc_date"].ToString(), r["ref"].ToString(),
+                reduces ? 0m : amt, reduces ? amt : 0m, bal));
+        }
+        return rows;
+    }
+    // الخزينة نقدية فقط: قبض نقدي − صرف نقدي − مصروفات نقدية (الآجل والبنكي خارجها)
+    // بفترة: أول مدة = الافتتاحي + حركات ما قبل الفترة، والحركة داخل الفترة فقط
+    public static (decimal opening, decimal receipts, decimal payments, decimal expCash, decimal movement, decimal closing)
+        Cash(string from = null, string to = null)
+    {
+        decimal open = ScalarDec("SELECT CAST(value AS REAL) FROM settings WHERE key='cash_opening'");
+        decimal Move(string f, string t, bool before)
+        {
+            string cond = before ? "doc_date<$0" : "doc_date BETWEEN $0 AND $1";
+            object[] a = before ? new object[]{ f } : new object[]{ f, t };
+            return SumDec($"SELECT amount FROM payments WHERE method='نقدي' AND direction='قبض' AND {cond}", a)
+                 - SumDec($"SELECT amount FROM payments WHERE method='نقدي' AND direction='صرف' AND {cond}", a)
+                 - SumDec($"SELECT amount FROM expenses WHERE method='نقدي' AND {cond}", a);
+        }
+        if (from == null)
+        {
+            decimal rec = SumDec("SELECT amount FROM payments WHERE method='نقدي' AND direction='قبض'");
+            decimal pay = SumDec("SELECT amount FROM payments WHERE method='نقدي' AND direction='صرف'");
+            decimal exp = SumDec("SELECT amount FROM expenses WHERE method='نقدي'");
+            decimal move = Money(rec - pay - exp);
+            return (open, rec, pay, exp, move, Money(open + move));
+        }
+        decimal periodOpen = Money(open + Move(from, null, true));
+        decimal r2 = SumDec("SELECT amount FROM payments WHERE method='نقدي' AND direction='قبض' AND doc_date BETWEEN $0 AND $1", from, to);
+        decimal p2 = SumDec("SELECT amount FROM payments WHERE method='نقدي' AND direction='صرف' AND doc_date BETWEEN $0 AND $1", from, to);
+        decimal e2 = SumDec("SELECT amount FROM expenses WHERE method='نقدي' AND doc_date BETWEEN $0 AND $1", from, to);
+        decimal m2 = Money(r2 - p2 - e2);
+        return (periodOpen, r2, p2, e2, m2, Money(periodOpen + m2));
+    }
+    // صافي الحركات البنكية (بطاقة/شيك/تحويل) منفصلاً عن النقدية والآجل
+    public static decimal BankNet(string from = null, string to = null)
+    {
+        string cond = from == null ? "" : " AND doc_date BETWEEN $0 AND $1";
+        object[] a = from == null ? Array.Empty<object>() : new object[]{ from, to };
+        return Money(
+            SumDec($"SELECT amount FROM payments WHERE method IN('بطاقة','شيك','تحويل') AND direction='قبض'{cond}", a)
+          - SumDec($"SELECT amount FROM payments WHERE method IN('بطاقة','شيك','تحويل') AND direction='صرف'{cond}", a)
+          - SumDec($"SELECT amount FROM expenses WHERE method IN('بطاقة','شيك','تحويل'){cond}", a));
     }
 
-    public record Line(long ItemId, string Name, string Unit, double Pack, double Qty, double Price, double LineDiscount);
-    public static (string number, double net, double remaining) CreateInvoice(
+    public record Line(long ItemId, string Name, string Unit, decimal Pack, decimal Qty, decimal Price, decimal LineDiscount);
+    public static (string number, decimal net, decimal remaining, decimal tax) CreateInvoice(
         string kind, long? custId, long? supId, List<Line> lines,
-        double discount, double discountPct, double paid, string notes)
+        decimal discount, decimal discountPct, decimal paid, string notes)
     {
-        if (lines.Count == 0) throw new Exception("فاتورة بلا أصناف");
-        if (discount < 0 || discountPct < 0 || discountPct > 100 || paid < 0)
-            throw new Exception("قيم الخصم أو المدفوع غير صحيحة");
-        foreach (var l in lines)
-            if (l.Qty <= 0 || l.Pack <= 0 || l.Price < 0 || l.LineDiscount < 0 || l.LineDiscount > l.Qty * l.Price)
-                throw new Exception("كمية أو سعر غير صحيح في سطر: " + l.Name);
+        var calc = CalcInvoice(lines, discount, discountPct, paid);
         // تجميع الأسطر المكررة قبل فحص المخزون
-        if (kind == "بيع" || kind == "نقطة بيع")
+        if (kind == "بيع" || kind == "نقطة بيع" || kind == "إرجاع شراء")
             foreach (var g in lines.GroupBy(l => l.ItemId))
             {
-                double have = Scalar("SELECT qty FROM stock_balances WHERE item_id=$0 AND warehouse_id=1", g.Key);
-                if (g.Sum(l => l.Qty * l.Pack) > have + 1e-9)
+                decimal have = ScalarDec("SELECT qty FROM stock_balances WHERE item_id=$0 AND warehouse_id=1", g.Key);
+                if (g.Sum(l => l.Qty * l.Pack) > have)
                     throw new Exception($"الكمية أكبر من المخزون: {g.First().Name} المتاح {have:0.###}");
             }
-        double total = 0, costTotal = 0;
-        foreach (var l in lines)
-        {
-            total += l.Qty * l.Price - l.LineDiscount;
-            double cost = Scalar("SELECT cost FROM items WHERE id=$0", l.ItemId);
-            if (kind == "بيع" || kind == "نقطة بيع")
-            {
-                double have = Scalar("SELECT qty FROM stock_balances WHERE item_id=$0 AND warehouse_id=1", l.ItemId);
-                if (l.Qty * l.Pack > have + 1e-9)
-                    throw new Exception($"الكمية أكبر من المخزون: {l.Name} المتاح {have:0.###}");
-                costTotal += l.Qty * l.Pack * cost;
-            }
-        }
-        double net = (total - discount) * (1 - discountPct / 100);
-        double remaining = net - paid;
+        decimal costTotal = 0m;
+        if (kind == "بيع" || kind == "نقطة بيع")
+            foreach (var l in lines)
+                costTotal += Money(l.Qty * l.Pack * ScalarDec("SELECT cost FROM items WHERE id=$0", l.ItemId));
         string prefix = kind switch { "شراء" => "91", "ترجيع" => "93", "إرجاع شراء" => "92", _ => "97" };
         string number = prefix + (ScalarLong(
             "SELECT COALESCE(MAX(CAST(substr(number,3) AS INTEGER)),0) FROM invoices WHERE number LIKE $0", prefix + "%") + 1).ToString("D7");
@@ -135,32 +271,35 @@ public static class Db
         Exec("BEGIN");
         try {
         long invId = Insert(@"INSERT INTO invoices(number,kind,doc_date,customer_id,supplier_id,warehouse_id,
-            total,discount,discount_pct,net,paid,remaining,cost_total,notes,user_name)
-            VALUES($0,$1,$2,$3,$4,1,$5,$6,$7,$8,$9,$10,$11,$12,$13)",
-            number, kind, today, custId, supId, total, discount, discountPct, net, paid, remaining, costTotal, notes, CurrentUser);
+            total,discount,discount_pct,net,paid,remaining,cost_total,notes,user_name,tax_amount,tax_pct_applied)
+            VALUES($0,$1,$2,$3,$4,1,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15)",
+            number, kind, today, custId, supId, calc.Total, discount, discountPct, calc.Net, paid,
+            calc.Remaining, costTotal, notes, CurrentUser, calc.TaxAmount, calc.TaxPctApplied);
         foreach (var l in lines)
         {
-            double cost = Scalar("SELECT cost FROM items WHERE id=$0", l.ItemId);
+            decimal cost = ScalarDec("SELECT cost FROM items WHERE id=$0", l.ItemId);
             Exec(@"INSERT INTO invoice_lines(invoice_id,item_id,unit,pack_qty,qty,price,line_discount,value,cost)
                    VALUES($0,$1,$2,$3,$4,$5,$6,$7,$8)",
-                invId, l.ItemId, l.Unit, l.Pack, l.Qty, l.Price, l.LineDiscount, l.Qty * l.Price - l.LineDiscount, cost);
-            double baseQty = l.Qty * l.Pack;
+                invId, l.ItemId, l.Unit, l.Pack, l.Qty, l.Price, l.LineDiscount,
+                Money(l.Qty * l.Price) - l.LineDiscount, cost);
+            decimal baseQty = l.Qty * l.Pack;
             switch (kind)
             {
                 case "شراء":
-                    double oldQty = Scalar("SELECT qty FROM stock_balances WHERE item_id=$0 AND warehouse_id=1", l.ItemId);
-                    double unitCost = l.Price / l.Pack;
-                    double newCost = oldQty + baseQty > 0 ? (oldQty * cost + baseQty * unitCost) / (oldQty + baseQty) : unitCost;
+                    decimal oldQty = ScalarDec("SELECT qty FROM stock_balances WHERE item_id=$0 AND warehouse_id=1", l.ItemId);
+                    decimal unitCost = l.Pack == 0 ? 0 : Money(l.Price / l.Pack);
+                    decimal newCost = oldQty + baseQty > 0
+                        ? Money((oldQty * cost + baseQty * unitCost) / (oldQty + baseQty)) : unitCost;
                     AdjustStock(l.ItemId, baseQty, "شراء", number);
                     Exec("UPDATE items SET cost=$0,last_purchase=$1 WHERE id=$2", newCost, unitCost, l.ItemId);
                     break;
                 case "بيع": case "نقطة بيع":
                     AdjustStock(l.ItemId, -baseQty, "بيع", number);
-                    Exec("UPDATE items SET last_sale=$0 WHERE id=$1", l.Price / l.Pack, l.ItemId);
+                    Exec("UPDATE items SET last_sale=$0 WHERE id=$1", Money(l.Price / l.Pack), l.ItemId);
                     break;
                 case "ترجيع":
                     AdjustStock(l.ItemId, baseQty, "مرتجع بيع", number);
-                    costTotal += baseQty * cost;
+                    costTotal += Money(baseQty * cost);
                     break;
                 case "إرجاع شراء":
                     AdjustStock(l.ItemId, -baseQty, "مرتجع شراء", number);
@@ -177,7 +316,7 @@ public static class Db
         }
         Audit("فاتورة " + kind, number);
         Exec("COMMIT");
-        return (number, net, remaining);
+        return (number, calc.Net, calc.Remaining, calc.TaxAmount);
         } catch { try { Exec("ROLLBACK"); } catch { } throw; }
     }
 

@@ -111,13 +111,13 @@ class ItemForm : Form
             long id = Db.Insert(@"INSERT INTO items(code,name,alt_name,base_unit,barcode,cost,price_retail,
                 price_wholesale1,price_wholesale2,profit_pct,min_qty,return_value,active)
                 VALUES($0,$1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,1)",
-                code.Text, name.Text, alt.Text, unit.Text, barcode.Text, Ui.Num(cost), Ui.Num(retail),
-                Ui.Num(w1), Ui.Num(w2), Ui.Num(profit), Ui.Num(min), Ui.Num(retval));
+                code.Text, name.Text, alt.Text, unit.Text, barcode.Text, Ui.NumD(cost), Ui.NumD(retail),
+                Ui.NumD(w1), Ui.NumD(w2), Ui.NumD(profit), Ui.NumD(min), Ui.NumD(retval));
             Db.Exec("INSERT OR IGNORE INTO item_units(item_id,unit,barcode,pack_qty,sale_price) VALUES($0,$1,$2,1,$3)",
-                id, unit.Text, barcode.Text == "" ? null : barcode.Text, Ui.Num(retail));
+                id, unit.Text, barcode.Text == "" ? null : barcode.Text, Ui.NumD(retail));
             if (subunit.Text != "")
                 Db.Exec("INSERT OR IGNORE INTO item_units(item_id,unit,barcode,pack_qty,sale_price) VALUES($0,$1,$2,$3,$4)",
-                    id, subunit.Text, subbarcode.Text == "" ? null : subbarcode.Text, Ui.Num(pack), Ui.Num(subprice));
+                    id, subunit.Text, subbarcode.Text == "" ? null : subbarcode.Text, Ui.NumD(pack), Ui.NumD(subprice));
             MessageBox.Show("تم حفظ الصنف ✔"); LoadGrid();
         }
         catch (Exception ex) { MessageBox.Show(Ui.Err(ex)); }
@@ -173,13 +173,13 @@ class CustomerForm : Form
                 Db.Insert(@"INSERT INTO customers(name,type,phone,email,address,region,governorate,classification,
                     opening_balance,credit_limit,notes) VALUES($0,$1,$2,$3,$4,$5,$6,$7,$8,$9,$10)",
                     name.Text, type.Text, phone.Text, email.Text, address.Text, region.Text, gov.Text, cls.Text,
-                    Ui.Num(open), Ui.Num(limit), notes.Text);
+                    Ui.NumD(open), Ui.NumD(limit), notes.Text);
                 LoadGrid();
             }),
             ("📋 كشف المدينين", (s, e) =>
             {
                 var dt = Db.Table("SELECT id,name,type FROM customers");
-                dt.Columns.Add("المستحق", typeof(double));
+                dt.Columns.Add("المستحق", typeof(decimal));
                 foreach (DataRow r in dt.Rows) r["المستحق"] = Db.CustBalance(Convert.ToInt64(r["id"]));
                 ItemForm.ShowTable("كشف المدينين", dt);
             }))));
@@ -195,7 +195,7 @@ class CustomerForm : Form
         var supPanel = new Panel { Dock = DockStyle.Fill };
         supPanel.Controls.Add(Lay.WithSide(supFields, Lay.SideButtons(("💾 حفظ مورد", (s, e) =>
         {
-            Db.Insert("INSERT INTO suppliers(name,phone,opening_balance) VALUES($0,$1,$2)", sname.Text, sphone.Text, Ui.Num(sopen));
+            Db.Insert("INSERT INTO suppliers(name,phone,opening_balance) VALUES($0,$1,$2)", sname.Text, sphone.Text, Ui.NumD(sopen));
             LoadGrid();
         }))));
         bottom.Controls.Add(supPanel);
@@ -208,18 +208,18 @@ class CustomerForm : Form
     void LoadGrid()
     {
         var dt = Db.Table("SELECT id الرقم,name اسم_العميل,type النوع,phone الهاتف FROM customers ORDER BY id");
-        dt.Columns.Add("الرصيد_الحالي", typeof(double));
+        dt.Columns.Add("الرصيد_الحالي", typeof(decimal));
         foreach (DataRow r in dt.Rows) r["الرصيد_الحالي"] = Db.CustBalance(Convert.ToInt64(r["الرقم"]));
         grid.DataSource = dt;
         var st = Db.Table("SELECT id الرقم,name اسم_المورد,phone الهاتف FROM suppliers ORDER BY id");
-        st.Columns.Add("الرصيد_المستحق", typeof(double));
+        st.Columns.Add("الرصيد_المستحق", typeof(decimal));
         foreach (DataRow r in st.Rows) r["الرصيد_المستحق"] = Db.SupBalance(Convert.ToInt64(r["الرقم"]));
         supGrid.DataSource = st;
     }
 }
 
 record ComboItem(long Id, string Text) { public override string ToString() => Text; }
-record UnitItem(string Unit, double Pack, double Price) { public override string ToString() => $"{Unit} (عبوة {Pack})"; }
+record UnitItem(string Unit, decimal Pack, decimal Price) { public override string ToString() => $"{Unit} (عبوة {Pack})"; }
 
 class InvoiceForm : Form
 {
@@ -260,7 +260,7 @@ class InvoiceForm : Form
             {
                 if (item.SelectedItem is ComboItem ci && unit.SelectedItem is UnitItem ui)
                 {
-                    lines.Add(new Db.Line(ci.Id, ci.Text, ui.Unit, ui.Pack, Ui.Num(qty), Ui.Num(price), Ui.Num(ldisc)));
+                    lines.Add(new Db.Line(ci.Id, ci.Text, ui.Unit, ui.Pack, Ui.NumD(qty), Ui.NumD(price), Ui.NumD(ldisc)));
                     Calc();
                 }
             }),
@@ -281,13 +281,13 @@ class InvoiceForm : Form
         unit.Items.Clear();
         if (item.SelectedItem is not ComboItem ci) return;
         foreach (DataRow r in Db.Table("SELECT unit,pack_qty,sale_price FROM item_units WHERE item_id=$0", ci.Id).Rows)
-            unit.Items.Add(new UnitItem(r["unit"].ToString(), Convert.ToDouble(r["pack_qty"]), Convert.ToDouble(r["sale_price"])));
+            unit.Items.Add(new UnitItem(r["unit"].ToString(), Db.Dec(r["pack_qty"]), Db.Dec(r["sale_price"])));
         if (unit.Items.Count > 0) unit.SelectedIndex = 0;
     }
     void UnitPrice()
     {
         if (item.SelectedItem is not ComboItem ci || unit.SelectedItem is not UnitItem ui) return;
-        price.Text = (kind == "شراء" ? Db.Scalar("SELECT cost FROM items WHERE id=$0", ci.Id) * ui.Pack : ui.Price).ToString("0.000");
+        price.Text = (kind == "شراء" ? Db.ScalarDec("SELECT cost FROM items WHERE id=$0", ci.Id) * ui.Pack : ui.Price).ToString("0.000");
     }
     void Calc()
     {
@@ -296,9 +296,14 @@ class InvoiceForm : Form
         dt.Columns.Add("السعر"); dt.Columns.Add("خصم_السطر"); dt.Columns.Add("القيمة");
         foreach (var l in lines) dt.Rows.Add(l.Name, l.Unit, l.Qty, l.Price.ToString("0.000"), l.LineDiscount.ToString("0.000"), (l.Qty * l.Price - l.LineDiscount).ToString("0.000"));
         grid.DataSource = dt;
-        double total = lines.Sum(l => l.Qty * l.Price - l.LineDiscount);
-        double net = (total - Ui.Num(disc)) * (1 - Ui.Num(dpct) / 100);
-        totals.Text = $"الإجمالي {total:0.000} | الصافي {net:0.000} | المتبقي {net - Ui.Num(paid):0.000}";
+        try
+        {
+            var c = Db.CalcInvoice(lines, Ui.NumD(disc), Ui.NumD(dpct), Ui.NumD(paid));
+            totals.Text = $"الإجمالي {c.Total:0.000} | بعد الخصم {c.AfterDiscount:0.000}"
+                + (c.TaxPctApplied > 0 ? $" | ضريبة {c.TaxPctApplied:0.##}% = {c.TaxAmount:0.000}" : "")
+                + $" | الصافي {c.Net:0.000} | المتبقي {c.Remaining:0.000}";
+        }
+        catch (Exception ex) { totals.Text = lines.Count == 0 ? "أضف صنفاً" : Ui.Err(ex); }
     }
     void Save()
     {
@@ -306,8 +311,8 @@ class InvoiceForm : Form
         {
             long? pid = party.SelectedItem is ComboItem ci ? ci.Id : null;
             var r = Db.CreateInvoice(kind, kind == "شراء" ? null : pid, kind == "شراء" ? pid : null,
-                lines, Ui.Num(disc), Ui.Num(dpct), Ui.Num(paid), notes.Text);
-            MessageBox.Show($"تم ترحيل الفاتورة {r.number}\nالصافي {r.net:0.000} — المتبقي {r.remaining:0.000} ✔");
+                lines, Ui.NumD(disc), Ui.NumD(dpct), Ui.NumD(paid), notes.Text);
+            MessageBox.Show($"تم ترحيل الفاتورة {r.number}\n" + (r.tax > 0 ? $"الضريبة {r.tax:0.000}\n" : "") + $"الصافي {r.net:0.000} — المتبقي {r.remaining:0.000} ✔");
             lines.Clear(); Calc();
         }
         catch (Exception ex) { MessageBox.Show(Ui.Err(ex), "التاجر", MessageBoxButtons.OK, MessageBoxIcon.Warning); }
@@ -395,15 +400,15 @@ class PosForm : Form
         if (dt.Rows.Count == 0) { msg.Text = "باركود غير موجود"; return; }
         var r = dt.Rows[0];
         lines.Add(new Db.Line(Convert.ToInt64(r["id"]), r["name"].ToString(),
-            r["unit"]?.ToString() ?? "قطعة", r["pack_qty"] is DBNull ? 1 : Convert.ToDouble(r["pack_qty"]),
-            1, r["sale_price"] is DBNull ? 0 : Convert.ToDouble(r["sale_price"]), 0));
+            r["unit"]?.ToString() ?? "قطعة", r["pack_qty"] is DBNull ? 1m : Db.Dec(r["pack_qty"]),
+            1m, r["sale_price"] is DBNull ? 0m : Db.Dec(r["sale_price"]), 0m));
         barcode.Clear(); Calc();
     }
     void AddItem(long id)
     {
         var dt = Db.Table("SELECT name,base_unit,price_retail FROM items WHERE id=$0", id);
         lines.Add(new Db.Line(id, dt.Rows[0]["name"].ToString(), dt.Rows[0]["base_unit"].ToString(),
-            1, 1, Convert.ToDouble(dt.Rows[0]["price_retail"]), 0));
+            1m, 1m, Db.Dec(dt.Rows[0]["price_retail"]), 0m));
         Calc();
     }
     void Suspend()
@@ -419,19 +424,28 @@ class PosForm : Form
         dt.Columns.Add("سعر_الوحدة"); dt.Columns.Add("القيمة");
         foreach (var l in lines) dt.Rows.Add(l.Name, l.Unit, l.Qty, l.Price.ToString("0.000"), (l.Qty * l.Price).ToString("0.000"));
         grid.DataSource = dt;
-        double total = lines.Sum(l => l.Qty * l.Price);
-        double net = total * (1 - Ui.Num(dpct) / 100);
-        totalLbl.Text = total.ToString("0.000"); netLbl.Text = net.ToString("0.000");
-        remLbl.Text = (Ui.Num(paid) - net).ToString("0.000");
+        try
+        {
+            var c = Db.CalcInvoice(lines, 0m, Ui.NumD(dpct), 0m);
+            totalLbl.Text = c.Total.ToString("0.000"); netLbl.Text = c.Net.ToString("0.000");
+            remLbl.Text = (Ui.NumD(paid) - c.Net).ToString("0.000");
+            if (c.TaxPctApplied > 0) msg.Text = $"ضريبة {c.TaxPctApplied:0.##}% = {c.TaxAmount:0.000} ضمن الصافي";
+        }
+        catch (Exception ex)
+        {
+            totalLbl.Text = "0.000"; netLbl.Text = "0.000"; remLbl.Text = "0.000";
+            if (lines.Count > 0) msg.Text = Ui.Err(ex);
+        }
     }
     void Save()
     {
         try
         {
             long cashId = Db.ScalarLong("SELECT id FROM customers WHERE name='عميل نقدي'");
-            double net = double.Parse(netLbl.Text);
-            double pay = kind == "ترجيع" ? net : Math.Min(Ui.Num(paid) == 0 ? net : Ui.Num(paid), net);
-            var r = Db.CreateInvoice(kind, cashId, null, lines, 0, Ui.Num(dpct), pay, "");
+            decimal net = decimal.Parse(netLbl.Text);
+            // المدفوع في نقطة البيع مبلغ مُستلم من الزبون والفرق باقٍ يُرد له، فالمُرحَّل لا يتجاوز الصافي
+            decimal pay = kind == "ترجيع" ? net : Math.Min(Ui.NumD(paid) == 0 ? net : Ui.NumD(paid), net);
+            var r = Db.CreateInvoice(kind, cashId, null, lines, 0m, Ui.NumD(dpct), pay, "");
             msg.Text = $"تم الترحيل {r.number} — الصافي {r.net:0.000} ✔";
             Ui.PrintText(kind == "ترجيع" ? "إيصال ارتجاع" : "إيصال بيع",
                 $"رقم الفاتورة {r.number}\n" +
@@ -459,9 +473,13 @@ class ExpenseForm : Form
             ("التاريخ", date), ("النوع", type), ("المبلغ", amount),
             ("طريقة الدفع", method), ("البيان", notes)), Lay.SideButtons(("💾 حفظ مصروف", (s, e) =>
         {
-            Db.Insert("INSERT INTO expenses(exp_type,amount,method,doc_date,notes) VALUES($0,$1,$2,$3,$4)",
-                type.Text, Ui.Num(amount), method.Text, date.Value.ToString("yyyy-MM-dd"), notes.Text);
-            LoadGrid();
+            try
+            {
+                Db.AddExpense(type.Text, Ui.NumD(amount), method.Text,
+                    date.Value.ToString("yyyy-MM-dd"), notes.Text);
+                LoadGrid();
+            }
+            catch (Exception ex) { MessageBox.Show(Ui.Err(ex), "التاجر", MessageBoxButtons.OK, MessageBoxIcon.Warning); }
         }))));
         grid = Ui.Grid(0, 0, 100, 100); grid.Dock = DockStyle.Fill;
         Controls.Add(grid); Controls.Add(top);
@@ -498,21 +516,25 @@ class ReportForm : Form
     void LoadReport()
     {
         string f = from.Value.ToString("yyyy-MM-dd"), t = to.Value.ToString("yyyy-MM-dd");
-        double Sum(string kind, string col = "net") =>
-            Db.Scalar($"SELECT COALESCE(SUM({col}),0) FROM invoices WHERE kind=$0 AND doc_date BETWEEN $1 AND $2", kind, f, t);
-        double sales = Sum("بيع") + Sum("نقطة بيع");
-        double salesCost = Sum("بيع", "cost_total") + Sum("نقطة بيع", "cost_total");
-        double returns = Sum("ترجيع"), retCost = Sum("ترجيع", "cost_total");
-        double exp = Db.Scalar("SELECT COALESCE(SUM(amount),0) FROM expenses WHERE doc_date BETWEEN $0 AND $1", f, t);
-        double expCash = Db.Scalar("SELECT COALESCE(SUM(amount),0) FROM expenses WHERE method='نقدي' AND doc_date BETWEEN $0 AND $1", f, t);
-        double gross = (sales - returns) - (salesCost - retCost);
-        double net = gross - exp;
-        var cash = Db.Cash();
+        decimal Sum(string kind, string col = "net") =>
+            Db.SumDec($"SELECT {col} FROM invoices WHERE kind=$0 AND doc_date BETWEEN $1 AND $2", kind, f, t);
+        decimal sales = Sum("بيع") + Sum("نقطة بيع");
+        decimal salesCost = Sum("بيع", "cost_total") + Sum("نقطة بيع", "cost_total");
+        decimal returns = Sum("ترجيع"), retCost = Sum("ترجيع", "cost_total");
+        decimal exp = Db.SumDec("SELECT amount FROM expenses WHERE doc_date BETWEEN $0 AND $1", f, t);
+        decimal expCash = Db.SumDec("SELECT amount FROM expenses WHERE method='نقدي' AND doc_date BETWEEN $0 AND $1", f, t);
+        decimal expBank = Db.SumDec("SELECT amount FROM expenses WHERE method IN('بطاقة','شيك','تحويل') AND doc_date BETWEEN $0 AND $1", f, t);
+        decimal expCredit = Db.SumDec("SELECT amount FROM expenses WHERE method='آجل' AND doc_date BETWEEN $0 AND $1", f, t);
+        decimal taxTotal = Db.SumDec("SELECT tax_amount FROM invoices WHERE doc_date BETWEEN $0 AND $1", f, t);
+        decimal gross = (sales - returns) - (salesCost - retCost);
+        decimal net = gross - exp;
+        var cash = Db.Cash(f, t);
         var dt = new DataTable(); dt.Columns.Add("نوع_الحركة"); dt.Columns.Add("القيمة");
-        void Row(string k, double v) => dt.Rows.Add(k, v.ToString("0.000"));
+        void Row(string k, decimal v) => dt.Rows.Add(k, v.ToString("0.000"));
         Row("مبيعات", sales); Row("مرتجعات مبيعات", returns);
         Row("مشتريات", Sum("شراء")); Row("مرتجع مشتريات", Sum("إرجاع شراء"));
-        Row("مصروفات نقدية", expCash); Row("مصروفات آجلة", exp - expCash);
+        Row("مصروفات نقدية", expCash); Row("مصروفات بنكية", expBank); Row("مصروفات آجلة", expCredit);
+        Row("إجمالي الضريبة", taxTotal); Row("صافي الحركة البنكية", Db.BankNet(f, t));
         Row("مجمل الربح", gross); Row("صافي الربح", net);
         Row("خزينة أول مدة", cash.opening); Row("صافي حركة النقدية", cash.movement);
         Row("خزينة آخر مدة", cash.closing);
