@@ -323,7 +323,7 @@ class InvoiceForm : Form
 class PosForm : Form
 {
     string kind; List<Db.Line> lines = new(); List<Db.Line> suspended;
-    ComboBox item, payMethod; TextBox barcode, dpct, paid;
+    ComboBox item, payMethod; TextBox barcode, dpct, paid, origInvoice;
     Label totalLbl, netLbl, remLbl, msg; DataGridView grid;
     public PosForm(string kind)
     {
@@ -345,6 +345,13 @@ class PosForm : Form
         topBar.Controls.AddRange(new Control[]
             { new Label { Text = "الباركود", AutoSize = true }, barcode,
               new Label { Text = "الصنف", AutoSize = true }, item, add });
+        if (kind == "ترجيع")
+        {
+            // مرتجع البيع مرتبط بفاتورة البيع الأصلية: رقمها إلزامي ويُربط كل سطر بسطره الأصلي
+            origInvoice = new TextBox { Width = 200 };
+            topBar.Controls.AddRange(new Control[]
+                { new Label { Text = "رقم فاتورة البيع الأصلية", AutoSize = true }, origInvoice });
+        }
 
         var side = new FlowLayoutPanel
         {
@@ -448,7 +455,18 @@ class PosForm : Form
             decimal net = decimal.Parse(netLbl.Text);
             // المدفوع في نقطة البيع مبلغ مُستلم من الزبون والفرق باقٍ يُرد له، فالمُرحَّل لا يتجاوز الصافي
             decimal pay = kind == "ترجيع" ? net : Math.Min(Ui.NumD(paid) == 0 ? net : Ui.NumD(paid), net);
-            var r = Db.CreateInvoice(kind, cashId, null, lines, 0m, Ui.NumD(dpct), pay, "", payMethod.Text);
+            var saveLines = lines;
+            if (kind == "ترجيع")
+            {
+                if (string.IsNullOrWhiteSpace(origInvoice.Text))
+                    throw new Exception("ادخل رقم فاتورة البيع الأصلية لربط المرتجع بسطرها الأصلي");
+                saveLines = lines.Select(l =>
+                {
+                    var o = Db.FindReturnableLine(origInvoice.Text, l.ItemId, l.Qty * l.Pack);
+                    return l with { OrigInvoiceId = o.invoiceId, OrigLineId = o.lineId };
+                }).ToList();
+            }
+            var r = Db.CreateInvoice(kind, cashId, null, saveLines, 0m, Ui.NumD(dpct), pay, "", payMethod.Text);
             msg.Text = $"تم الترحيل {r.number} — الصافي {r.net:0.000} ✔";
             Ui.PrintText(kind == "ترجيع" ? "إيصال ارتجاع" : "إيصال بيع",
                 $"رقم الفاتورة {r.number}\n" +

@@ -34,6 +34,9 @@ public static class Db
         // أعمدة الضريبة (ترحيل آمن: الفواتير القديمة ضريبتها صفر)
         foreach (var col in new[] { "tax_amount REAL DEFAULT 0", "tax_pct_applied REAL DEFAULT 0" })
         { try { Exec($"ALTER TABLE invoices ADD COLUMN {col}"); } catch { } }
+        // ربط مرتجع البيع بفاتورة وسطر البيع الأصليين (ترحيل آمن، المرتجعات القديمة بلا ربط)
+        foreach (var col in new[] { "orig_invoice_id INTEGER", "orig_line_id INTEGER" })
+        { try { Exec($"ALTER TABLE invoice_lines ADD COLUMN {col}"); } catch { } }
         foreach (var kv in new Dictionary<string,string>{
             ["company_name"]="منظومة التاجر للمبيعات والمخزون والحسابات",["currency"]="جنيه سوداني",
             ["tax_pct"]="0",["invoice_prefix"]="97",["thermal_printer"]="",["a4_printer"]="",
@@ -278,7 +281,32 @@ public static class Db
         return (salesEx, retEx, taxSales, taxReturns, gross, exp, Money(gross - exp));
     }
 
-    public record Line(long ItemId, string Name, string Unit, decimal Pack, decimal Qty, decimal Price, decimal LineDiscount);
+    public record Line(long ItemId, string Name, string Unit, decimal Pack, decimal Qty, decimal Price, decimal LineDiscount,
+        long? OrigInvoiceId = null, long? OrigLineId = null);
+    // الكمية الأساسية المرتجعة سابقاً من سطر بيع أصلي بعينه
+    public static decimal ReturnedQty(long origLineId)
+    {
+        decimal t = 0m;
+        foreach (DataRow r in Table("SELECT qty,pack_qty FROM invoice_lines WHERE orig_line_id=$0", origLineId).Rows)
+            t += Dec(r["qty"]) * Dec(r["pack_qty"]);
+        return Money(t);
+    }
+    // إيجاد سطر قابل للإرجاع في فاتورة بيع أصلية برقمها لصنف وكمية أساسية مطلوبة
+    public static (long invoiceId, long lineId) FindReturnableLine(string origNumber, long itemId, decimal baseQty)
+    {
+        var inv = Table("SELECT id,kind FROM invoices WHERE number=$0", origNumber?.Trim() ?? "");
+        if (inv.Rows.Count == 0) throw new Exception("فاتورة البيع الأصلية غير موجودة: " + origNumber);
+        string k = inv.Rows[0]["kind"].ToString();
+        if (k != "بيع" && k != "نقطة بيع") throw new Exception("الفاتورة الأصلية ليست فاتورة بيع");
+        long invId = Convert.ToInt64(inv.Rows[0]["id"]);
+        foreach (DataRow r in Table("SELECT id,qty,pack_qty FROM invoice_lines WHERE invoice_id=$0 AND item_id=$1 ORDER BY id", invId, itemId).Rows)
+        {
+            long lid = Convert.ToInt64(r["id"]);
+            decimal sold = Dec(r["qty"]) * Dec(r["pack_qty"]);
+            if (ReturnedQty(lid) + baseQty <= sold) return (invId, lid);
+        }
+        throw new Exception("لا توجد كمية قابلة للإرجاع لهذا الصنف في الفاتورة الأصلية (بيعت أو أُرجعت بالكامل)");
+    }
     public static (string number, decimal net, decimal remaining, decimal tax) CreateInvoice(
         string kind, long? custId, long? supId, List<Line> lines,
         decimal discount, decimal discountPct, decimal paid, string notes, string payMethod = "نقدي")
@@ -295,6 +323,37 @@ public static class Db
                 if (g.Sum(l => l.Qty * l.Pack) > have)
                     throw new Exception($"الكمية أكبر من المخزون: {g.First().Name} المتاح {have:0.###}");
             }
+        // مرتجع البيع مرتبط إلزامياً بسطر البيع الأصلي: تكلفته التاريخية منه تحديداً،
+        // ومجموع المرتجع سابقاً + الجديد (بوحدة أساسية) لا يتجاوز كمية السطر المباعة.
+        var origCost = new Dictionary<long, decimal>();
+        if (kind == "ترجيع")
+        {
+            foreach (var g in lines.GroupBy(l => l.OrigLineId))
+            {
+                if (g.Key == null)
+                    throw new Exception("مرتجع البيع يجب ربطه بفاتورة البيع الأصلية وسطرها الأصلي");
+                var o = Table(@"SELECT il.invoice_id,il.item_id,il.qty,il.pack_qty,il.cost,i.kind,i.customer_id
+                    FROM invoice_lines il JOIN invoices i ON i.id=il.invoice_id WHERE il.id=$0", g.Key.Value);
+                if (o.Rows.Count == 0) throw new Exception("سطر البيع الأصلي غير موجود");
+                var orow = o.Rows[0];
+                string okind = orow["kind"].ToString();
+                if (okind != "بيع" && okind != "نقطة بيع")
+                    throw new Exception("السطر المرتبط ليس سطر بيع أصلياً");
+                if (g.Any(l => l.OrigInvoiceId != null && l.OrigInvoiceId.Value != Convert.ToInt64(orow["invoice_id"])))
+                    throw new Exception("فاتورة البيع الأصلية لا تطابق سطر البيع الأصلي");
+                if (g.Any(l => l.ItemId != Convert.ToInt64(orow["item_id"])))
+                    throw new Exception("صنف المرتجع لا يطابق صنف سطر البيع الأصلي");
+                if (custId != null && orow["customer_id"] is not DBNull
+                    && Convert.ToInt64(orow["customer_id"]) != custId.Value)
+                    throw new Exception("عميل المرتجع لا يطابق عميل فاتورة البيع الأصلية");
+                decimal soldBase = Dec(orow["qty"]) * Dec(orow["pack_qty"]);
+                decimal newBase = g.Sum(l => l.Qty * l.Pack);
+                decimal prev = ReturnedQty(g.Key.Value);
+                if (prev + newBase > soldBase)
+                    throw new Exception($"كمية المرتجع تتجاوز المباع في السطر الأصلي: مباع {soldBase:0.###}، مرتجع سابقاً {prev:0.###}، جديد {newBase:0.###}");
+                origCost[g.Key.Value] = Dec(orow["cost"]);
+            }
+        }
         decimal costTotal = 0m;
         if (kind == "بيع" || kind == "نقطة بيع")
             foreach (var l in lines)
@@ -313,21 +372,13 @@ public static class Db
         foreach (var l in lines)
         {
             decimal cost = ScalarDec("SELECT cost FROM items WHERE id=$0", l.ItemId);
-            if (kind == "ترجيع")
-            {
-                // تكلفة مرتجع البيع تاريخية: من أحدث سطر بيع أصلي لنفس الصنف (ولنفس العميل إن وجد)
-                // كما خُزّنت وقت البيع في invoice_lines.cost، لا التكلفة الحالية وحدها.
-                // إن لم يوجد بيع أصلي (بيانات قديمة) نرجع للتكلفة الحالية.
-                var orig = Table(@"SELECT il.cost FROM invoice_lines il JOIN invoices i ON i.id=il.invoice_id
-                    WHERE il.item_id=$0 AND i.kind IN('بيع','نقطة بيع')
-                    AND ($1 IS NULL OR i.customer_id=$1) ORDER BY i.id DESC, il.id DESC LIMIT 1",
-                    l.ItemId, custId);
-                if (orig.Rows.Count > 0) cost = Dec(orig.Rows[0][0]);
-            }
-            Exec(@"INSERT INTO invoice_lines(invoice_id,item_id,unit,pack_qty,qty,price,line_discount,value,cost)
-                   VALUES($0,$1,$2,$3,$4,$5,$6,$7,$8)",
+            if (kind == "ترجيع") cost = origCost[l.OrigLineId.Value]; // تاريخية من السطر الأصلي تحديداً
+            Exec(@"INSERT INTO invoice_lines(invoice_id,item_id,unit,pack_qty,qty,price,line_discount,value,cost,orig_invoice_id,orig_line_id)
+                   VALUES($0,$1,$2,$3,$4,$5,$6,$7,$8,$9,$10)",
                 invId, l.ItemId, l.Unit, l.Pack, l.Qty, l.Price, l.LineDiscount,
-                Money(l.Qty * l.Price) - l.LineDiscount, cost);
+                Money(l.Qty * l.Price) - l.LineDiscount, cost,
+                kind == "ترجيع" ? (object)(l.OrigInvoiceId ?? ScalarLong("SELECT invoice_id FROM invoice_lines WHERE id=$0", l.OrigLineId.Value)) : null,
+                kind == "ترجيع" ? (object)l.OrigLineId.Value : null);
             decimal baseQty = l.Qty * l.Pack;
             switch (kind)
             {
@@ -425,7 +476,7 @@ CREATE TABLE IF NOT EXISTS invoices(id INTEGER PRIMARY KEY, number TEXT UNIQUE, 
  status TEXT DEFAULT 'مرحّلة', notes TEXT, user_name TEXT);
 CREATE TABLE IF NOT EXISTS invoice_lines(id INTEGER PRIMARY KEY, invoice_id INTEGER, item_id INTEGER,
  unit TEXT, pack_qty REAL DEFAULT 1, qty REAL, price REAL, line_discount REAL DEFAULT 0,
- value REAL, cost REAL DEFAULT 0);
+ value REAL, cost REAL DEFAULT 0, orig_invoice_id INTEGER, orig_line_id INTEGER);
 CREATE TABLE IF NOT EXISTS stock_movements(id INTEGER PRIMARY KEY, item_id INTEGER, warehouse_id INTEGER,
  qty REAL, kind TEXT, ref TEXT, doc_date TEXT);
 CREATE TABLE IF NOT EXISTS stock_balances(item_id INTEGER, warehouse_id INTEGER, qty REAL DEFAULT 0,

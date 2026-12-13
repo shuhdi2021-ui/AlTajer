@@ -6,6 +6,10 @@ Console.WriteLine("TEST DB (temporary, isolated): " + Db.DbPath);
 int passed = 0, failed = 0;
 void Check(string name, bool ok) { Console.WriteLine((ok ? "PASS " : "FAIL ") + name); if (ok) passed++; else { failed++; Environment.ExitCode = 1; } }
 bool Throws(Action a) { try { a(); return false; } catch { return true; } }
+// سطر بيع أصلي برقم فاتورته (لربط المرتجعات)
+(long inv, long line) OrigOf(string number, long itemId) =>
+    (Db.ScalarLong("SELECT id FROM invoices WHERE number=$0", number),
+     Db.ScalarLong("SELECT il.id FROM invoice_lines il JOIN invoices i ON i.id=il.invoice_id WHERE i.number=$0 AND il.item_id=$1 ORDER BY il.id LIMIT 1", number, itemId));
 Check("default currency is Sudanese pound", Db.GetSetting("currency") == "جنيه سوداني");
 // ترحيل قاعدة قديمة: «د.ل» افتراضية بلا علامة اختيار -> جنيه سوداني
 Db.SetSetting("currency", "د.ل"); Db.Exec("DELETE FROM settings WHERE key='currency_user_set'");
@@ -34,18 +38,18 @@ Check("stock 240 + weighted cost 4.5", Db.ScalarDec("SELECT qty FROM stock_balan
     && Db.ScalarDec("SELECT cost FROM items WHERE id=$0", item) == 4.5m);
 Check("supplier due 600", Db.SupBalance(sup) == 600m);
 long cashId = Db.ScalarLong("SELECT id FROM customers WHERE name='عميل نقدي'");
-Db.CreateInvoice("نقطة بيع", cashId, null, new() { new(item, "حليب", "قطعة", 1m, 3m, 5m, 0m) }, 0m, 0m, 15m, "");
-Db.CreateInvoice("بيع", cust, null, new() { new(item, "حليب", "علبة", 12m, 1m, 54m, 0m) }, 0m, 0m, 20m, "");
+var posSale1 = Db.CreateInvoice("نقطة بيع", cashId, null, new() { new(item, "حليب", "قطعة", 1m, 3m, 5m, 0m) }, 0m, 0m, 15m, "");
+var custSale1 = Db.CreateInvoice("بيع", cust, null, new() { new(item, "حليب", "علبة", 12m, 1m, 54m, 0m) }, 0m, 0m, 20m, "");
 Check("customer balance after partial sale = 34", Db.CustBalance(cust) == 34m);
 Db.CreateInvoice("نقطة بيع", cashId, null, new() { new(item, "حليب", "علبة", 12m, 1m, 55m, 0m) }, 0m, 0m, 55m, "");
 // مرتجع بيع نقدي: نقدية تخرج، رصيد العميل النقدي لا يتغير
 decimal cashBeforeRet = Db.Cash().closing;
-Db.CreateInvoice("ترجيع", cashId, null, new() { new(item, "حليب", "قطعة", 1m, 1m, 5m, 0m) }, 0m, 0m, 5m, "");
+{ var o = OrigOf(posSale1.number, item); Db.CreateInvoice("ترجيع", cashId, null, new() { new(item, "حليب", "قطعة", 1m, 1m, 5m, 0m, o.inv, o.line) }, 0m, 0m, 5m, ""); }
 Check("cash return reduces treasury by 5", Db.Cash().closing == cashBeforeRet - 5m);
 Check("cash customer balance stays 0 after cash return", Db.CustBalance(cashId) == 0m);
 // مرتجع بيع آجل: ينقّص رصيد العميل، لا يمس النقدية
 decimal cashBeforeCreditRet = Db.Cash().closing;
-Db.CreateInvoice("ترجيع", cust, null, new() { new(item, "حليب", "قطعة", 1m, 1m, 4.5m, 0m) }, 0m, 0m, 0m, "");
+{ var o = OrigOf(custSale1.number, item); Db.CreateInvoice("ترجيع", cust, null, new() { new(item, "حليب", "قطعة", 1m, 1m, 4.5m, 0m, o.inv, o.line) }, 0m, 0m, 0m, ""); }
 Check("credit return reduces customer to 29.5", Db.CustBalance(cust) == 29.5m);
 Check("credit return does not touch treasury", Db.Cash().closing == cashBeforeCreditRet);
 Check("final stock 215", Db.ScalarDec("SELECT qty FROM stock_balances WHERE item_id=$0", item) == 215m);
@@ -154,7 +158,8 @@ Check("card sale: bank +10, treasury unchanged", Db.BankNet() == bank0 + 10m && 
 Check("card sale payment method stored", Db.Table("SELECT method FROM payments WHERE ref=$0", cardSale.number).Rows[0][0].ToString() == "بطاقة");
 var chequeBuy = Db.CreateInvoice("شراء", null, sup, new() { new(item2, "سكر", "قطعة", 1m, 1m, 8m, 0m) }, 0m, 0m, 8m, "", "شيك");
 Check("cheque purchase: bank -8, treasury unchanged", Db.BankNet() == bank0 + 2m && Db.Cash().closing == cash0);
-var transferRet = Db.CreateInvoice("ترجيع", cust, null, new() { new(item2, "سكر", "قطعة", 1m, 1m, 10m, 0m) }, 0m, 0m, 10m, "", "تحويل");
+var oCard = OrigOf(cardSale.number, item2);
+var transferRet = Db.CreateInvoice("ترجيع", cust, null, new() { new(item2, "سكر", "قطعة", 1m, 1m, 10m, 0m, oCard.inv, oCard.line) }, 0m, 0m, 10m, "", "تحويل");
 Check("transfer return: bank -10, treasury unchanged", Db.BankNet() == bank0 - 8m && Db.Cash().closing == cash0);
 Check("credit method with paid amount blocked", Throws(() =>
     Db.CreateInvoice("بيع", cust, null, new() { new(item2, "سكر", "قطعة", 1m, 1m, 10m, 0m) }, 0m, 0m, 5m, "", "آجل")));
@@ -165,21 +170,61 @@ long item4 = Db.Insert("INSERT INTO items(code,name,base_unit,cost,price_retail)
 Db.Exec("INSERT INTO stock_balances(item_id,warehouse_id,qty) VALUES($0,1,10)", item4);
 Db.SetSetting("tax_pct", "10");
 var profit0 = Db.Profit(today, today);
-Db.CreateInvoice("بيع", cust2, null, new() { new(item4, "ضريبة", "قطعة", 1m, 1m, 100m, 0m) }, 0m, 0m, 110m, "");
+var taxSale = Db.CreateInvoice("بيع", cust2, null, new() { new(item4, "ضريبة", "قطعة", 1m, 1m, 100m, 0m) }, 0m, 0m, 110m, "");
 var profit1 = Db.Profit(today, today);
 Check("profit excludes collected sales tax (gross +50 not +60)",
     profit1.gross - profit0.gross == 50m && profit1.taxSales - profit0.taxSales == 10m
     && profit1.salesExTax - profit0.salesExTax == 100m);
-Db.CreateInvoice("ترجيع", cust2, null, new() { new(item4, "ضريبة", "قطعة", 1m, 1m, 100m, 0m) }, 0m, 0m, 110m, "");
+{ var o = OrigOf(taxSale.number, item4); Db.CreateInvoice("ترجيع", cust2, null, new() { new(item4, "ضريبة", "قطعة", 1m, 1m, 100m, 0m, o.inv, o.line) }, 0m, 0m, 110m, ""); }
 var profit2 = Db.Profit(today, today);
 Check("return tax handled compatibly (gross back, taxReturns +10)",
     profit2.gross == profit0.gross && profit2.taxReturns - profit0.taxReturns == 10m);
 Db.SetSetting("tax_pct", "0");
 // تكلفة مرتجع تاريخية: بيع بتكلفة 50 ثم تغيّرت التكلفة إلى 80، المرتجع يستعيد 50
+var histSale = Db.CreateInvoice("بيع", cust2, null, new() { new(item4, "ضريبة", "قطعة", 1m, 1m, 100m, 0m) }, 0m, 0m, 100m, "");
 Db.Exec("UPDATE items SET cost=80 WHERE id=$0", item4);
-var histRet = Db.CreateInvoice("ترجيع", cust2, null, new() { new(item4, "ضريبة", "قطعة", 1m, 1m, 100m, 0m) }, 0m, 0m, 0m, "");
+var oHist = OrigOf(histSale.number, item4);
+var histRet = Db.CreateInvoice("ترجيع", cust2, null, new() { new(item4, "ضريبة", "قطعة", 1m, 1m, 100m, 0m, oHist.inv, oHist.line) }, 0m, 0m, 0m, "");
 Check("sale return cost is historical 50 not current 80",
     Db.ScalarDec("SELECT cost_total FROM invoices WHERE number=$0", histRet.number) == 50m);
+// ===== ربط مرتجع البيع بسطر البيع الأصلي: تكلفة تاريخية محددة ومنع تجاوز/تكرار =====
+long item5 = Db.Insert("INSERT INTO items(code,name,base_unit,cost,price_retail) VALUES('5','مرتجع','قطعة',7,20)");
+Db.Exec("INSERT INTO stock_balances(item_id,warehouse_id,qty) VALUES($0,1,100)", item5);
+long custA = Db.Insert("INSERT INTO customers(name,type) VALUES('عميل أ','قطاعي')");
+long custB = Db.Insert("INSERT INTO customers(name,type) VALUES('عميل ب','قطاعي')");
+var saleA = Db.CreateInvoice("بيع", custA, null, new() { new(item5, "مرتجع", "قطعة", 1m, 10m, 20m, 0m) }, 0m, 0m, 200m, "");
+Db.Exec("UPDATE items SET cost=9 WHERE id=$0", item5); // أحدث بيع لعميل آخر بتكلفة مختلفة
+var saleB = Db.CreateInvoice("بيع", custB, null, new() { new(item5, "مرتجع", "قطعة", 1m, 10m, 20m, 0m) }, 0m, 0m, 200m, "");
+Db.Exec("UPDATE items SET cost=13 WHERE id=$0", item5); // التكلفة الحالية مختلفة عن الاثنتين
+var oA = OrigOf(saleA.number, item5); var oB = OrigOf(saleB.number, item5);
+var partialRet = Db.CreateInvoice("ترجيع", custA, null, new() { new(item5, "مرتجع", "قطعة", 1m, 4m, 20m, 0m, oA.inv, oA.line) }, 0m, 0m, 80m, "");
+Check("partial return cost from original line A (4x7=28, not latest 9 nor current 13)",
+    Db.ScalarDec("SELECT cost_total FROM invoices WHERE number=$0", partialRet.number) == 28m);
+Check("return line linked to original invoice+line in DB",
+    Db.ScalarLong("SELECT orig_invoice_id FROM invoice_lines il JOIN invoices i ON i.id=il.invoice_id WHERE i.number=$0", partialRet.number) == oA.inv
+    && Db.ScalarLong("SELECT orig_line_id FROM invoice_lines il JOIN invoices i ON i.id=il.invoice_id WHERE i.number=$0", partialRet.number) == oA.line);
+decimal stock5 = Db.ScalarDec("SELECT qty FROM stock_balances WHERE item_id=$0", item5);
+Check("second return exceeding sold qty blocked (4+7>10)", Throws(() =>
+    Db.CreateInvoice("ترجيع", custA, null, new() { new(item5, "مرتجع", "قطعة", 1m, 7m, 20m, 0m, oA.inv, oA.line) }, 0m, 0m, 0m, "")));
+Check("stock unchanged after blocked excess return", Db.ScalarDec("SELECT qty FROM stock_balances WHERE item_id=$0", item5) == stock5);
+Db.CreateInvoice("ترجيع", custA, null, new() { new(item5, "مرتجع", "قطعة", 1m, 6m, 20m, 0m, oA.inv, oA.line) }, 0m, 0m, 120m, "");
+Check("repeat return after full quantity returned blocked", Throws(() =>
+    Db.CreateInvoice("ترجيع", custA, null, new() { new(item5, "مرتجع", "قطعة", 1m, 1m, 20m, 0m, oA.inv, oA.line) }, 0m, 0m, 0m, "")));
+Check("return without original invoice/line blocked", Throws(() =>
+    Db.CreateInvoice("ترجيع", custA, null, new() { new(item5, "مرتجع", "قطعة", 1m, 1m, 20m, 0m) }, 0m, 0m, 0m, "")));
+Check("return linked to other customer's sale blocked", Throws(() =>
+    Db.CreateInvoice("ترجيع", custA, null, new() { new(item5, "مرتجع", "قطعة", 1m, 1m, 20m, 0m, oB.inv, oB.line) }, 0m, 0m, 0m, "")));
+Check("FindReturnableLine resolves by original invoice number",
+    Db.FindReturnableLine(saleB.number, item5, 3m).lineId == oB.line);
+// تحويل وحدات: بيع علبة (عبوة 12)، مرتجع 5 قطع ثم علبة كاملة يتجاوز، و7 قطع يكمل بالضبط
+var salePack = Db.CreateInvoice("بيع", custB, null, new() { new(item5, "مرتجع", "علبة", 12m, 1m, 240m, 0m) }, 0m, 0m, 240m, "");
+var oP = OrigOf(salePack.number, item5);
+Db.CreateInvoice("ترجيع", custB, null, new() { new(item5, "مرتجع", "قطعة", 1m, 5m, 20m, 0m, oP.inv, oP.line) }, 0m, 0m, 100m, "");
+Check("pack conversion: 5 pieces + full carton (12) exceeds sold 12, blocked", Throws(() =>
+    Db.CreateInvoice("ترجيع", custB, null, new() { new(item5, "مرتجع", "علبة", 12m, 1m, 240m, 0m, oP.inv, oP.line) }, 0m, 0m, 0m, "")));
+Db.CreateInvoice("ترجيع", custB, null, new() { new(item5, "مرتجع", "قطعة", 1m, 7m, 20m, 0m, oP.inv, oP.line) }, 0m, 0m, 140m, "");
+Check("pack conversion: 5+7 pieces = sold carton exactly, further return blocked", Throws(() =>
+    Db.CreateInvoice("ترجيع", custB, null, new() { new(item5, "مرتجع", "قطعة", 1m, 1m, 20m, 0m, oP.inv, oP.line) }, 0m, 0m, 0m, "")));
 // إعادة تشغيل على نفس القاعدة المؤقتة بمعرّفات متغيرة
 decimal stockItemBefore = Db.ScalarDec("SELECT qty FROM stock_balances WHERE item_id=$0", item);
 decimal custBalBefore = Db.CustBalance(cust);
