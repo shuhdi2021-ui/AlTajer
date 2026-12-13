@@ -225,6 +225,76 @@ Check("pack conversion: 5 pieces + full carton (12) exceeds sold 12, blocked", T
 Db.CreateInvoice("ترجيع", custB, null, new() { new(item5, "مرتجع", "قطعة", 1m, 7m, 20m, 0m, oP.inv, oP.line) }, 0m, 0m, 140m, "");
 Check("pack conversion: 5+7 pieces = sold carton exactly, further return blocked", Throws(() =>
     Db.CreateInvoice("ترجيع", custB, null, new() { new(item5, "مرتجع", "قطعة", 1m, 1m, 20m, 0m, oP.inv, oP.line) }, 0m, 0m, 0m, "")));
+
+// ===== إصلاحات المراجعة الثلاث: عميل المرتجع، تزامن، تحديد سطر أصلي مكرر =====
+// 1) مرتجع فاتورة باسم عميل بلا تمرير عميل: يرتبط بعميل الأصلية ورصيده يتأثر، لا عميل نقدي
+long item6 = Db.Insert("INSERT INTO items(code,name,base_unit,cost,price_retail) VALUES('6','عميل مرتجع','قطعة',3,10)");
+Db.Exec("INSERT INTO stock_balances(item_id,warehouse_id,qty) VALUES($0,1,100)", item6);
+long custC = Db.Insert("INSERT INTO customers(name,type) VALUES('عميل ج','قطاعي')");
+var saleC = Db.CreateInvoice("بيع", custC, null, new() { new(item6, "عميل مرتجع", "قطعة", 1m, 10m, 10m, 0m) }, 0m, 0m, 40m, "");
+Check("named sale customer balance 60 before return", Db.CustBalance(custC) == 60m);
+var oC = OrigOf(saleC.number, item6);
+decimal cashBalBefore = Db.CustBalance(cashId);
+var retC = Db.CreateInvoice("ترجيع", null, null, new() { new(item6, "عميل مرتجع", "قطعة", 1m, 2m, 10m, 0m, oC.inv, oC.line) }, 0m, 0m, 0m, "");
+Check("return auto-linked to original invoice customer (not cash customer)",
+    Db.ScalarLong("SELECT customer_id FROM invoices WHERE number=$0", retC.number) == custC);
+Check("named customer balance reduced 60->40 by credit return", Db.CustBalance(custC) == 40m);
+Check("cash customer balance untouched by named return", Db.CustBalance(cashId) == cashBalBefore);
+// مرتجع فاتورة نقطة بيع بلا تمرير عميل: يرتبط بعميلها النقدي الأصلي
+var posSaleC = Db.CreateInvoice("نقطة بيع", cashId, null, new() { new(item6, "عميل مرتجع", "قطعة", 1m, 5m, 10m, 0m) }, 0m, 0m, 50m, "");
+var oPosC = OrigOf(posSaleC.number, item6);
+decimal treasuryBeforePosRet = Db.Cash().closing;
+var retPosC = Db.CreateInvoice("ترجيع", null, null, new() { new(item6, "عميل مرتجع", "قطعة", 1m, 1m, 10m, 0m, oPosC.inv, oPosC.line) }, 0m, 0m, 10m, "");
+Check("POS return auto-linked to cash customer of original POS invoice",
+    Db.ScalarLong("SELECT customer_id FROM invoices WHERE number=$0", retPosC.number) == cashId);
+Check("POS cash return reduces treasury by 10, cash balance stays",
+    Db.Cash().closing == treasuryBeforePosRet - 10m && Db.CustBalance(cashId) == cashBalBefore);
+// 3) صنف مكرر في الفاتورة الأصلية بسعرين/تكلفتين: لا اختيار تلقائي، والتحديد الصريح يعتمد تكلفته
+var dupSale = Db.CreateInvoice("بيع", custC, null, new() {
+    new(item6, "عميل مرتجع", "قطعة", 1m, 5m, 10m, 0m),
+    new(item6, "عميل مرتجع", "قطعة", 1m, 5m, 12m, 0m) }, 0m, 0m, 110m, "");
+var dupLines = Db.Table("SELECT il.id FROM invoice_lines il JOIN invoices i ON i.id=il.invoice_id WHERE i.number=$0 ORDER BY il.id", dupSale.number);
+long dupLine1 = Convert.ToInt64(dupLines.Rows[0][0]), dupLine2 = Convert.ToInt64(dupLines.Rows[1][0]);
+Db.Exec("UPDATE invoice_lines SET cost=3 WHERE id=$0", dupLine1);
+Db.Exec("UPDATE invoice_lines SET cost=4 WHERE id=$0", dupLine2);
+var dupCands = Db.ReturnCandidates(dupSale.number, item6, 2m);
+Check("duplicate item: two eligible original lines exposed for explicit choice",
+    dupCands.Count == 2 && dupCands[0].Cost == 3m && dupCands[1].Cost == 4m && dupCands[1].Price == 12m);
+Check("ambiguous original line auto-choice refused", Throws(() => Db.FindReturnableLine(dupSale.number, item6, 2m)));
+long dupInv = Db.ScalarLong("SELECT id FROM invoices WHERE number=$0", dupSale.number);
+var dupRet2 = Db.CreateInvoice("ترجيع", null, null, new() { new(item6, "عميل مرتجع", "قطعة", 1m, 2m, 12m, 0m, dupInv, dupLine2) }, 0m, 0m, 24m, "");
+Check("explicit second line return uses its historical cost (2x4=8)",
+    Db.ScalarDec("SELECT cost_total FROM invoices WHERE number=$0", dupRet2.number) == 8m);
+var dupRet1 = Db.CreateInvoice("ترجيع", null, null, new() { new(item6, "عميل مرتجع", "قطعة", 1m, 2m, 10m, 0m, dupInv, dupLine1) }, 0m, 0m, 20m, "");
+Check("explicit first line return uses its historical cost (2x3=6)",
+    Db.ScalarDec("SELECT cost_total FROM invoices WHERE number=$0", dupRet1.number) == 6m);
+// 2) تزامن فعلي: اتصال خارجي (عملية أخرى) يحتجز BEGIN IMMEDIATE ويدخل مرتجع 6 من مباع 10،
+// ومرتجع متزامن 6 عبر Db ينتظر ثم يعيد الفحص داخل المعاملة فيُرفض، لا يتجاوز المجموع المباع
+var concSale = Db.CreateInvoice("بيع", custC, null, new() { new(item6, "عميل مرتجع", "قطعة", 1m, 10m, 10m, 0m) }, 0m, 0m, 100m, "");
+var oConc = OrigOf(concSale.number, item6);
+using (var ext = new Microsoft.Data.Sqlite.SqliteConnection($"Data Source={Db.DbPath}"))
+{
+    ext.Open();
+    void Ext(string sql) { using var c = ext.CreateCommand(); c.CommandText = sql; c.ExecuteNonQuery(); }
+    Ext("BEGIN IMMEDIATE");
+    Ext($"INSERT INTO invoices(number,kind,doc_date,customer_id,total,net,paid,remaining,cost_total) VALUES('939999999','ترجيع','{today}',{custC},60,60,60,0,18)");
+    Ext($"INSERT INTO invoice_lines(invoice_id,item_id,unit,pack_qty,qty,price,value,cost,orig_invoice_id,orig_line_id) SELECT id,{item6},'قطعة',1,6,10,60,3,{oConc.inv},{oConc.line} FROM invoices WHERE number='939999999'");
+    var concTask = Task.Run(() => Throws(() =>
+        Db.CreateInvoice("ترجيع", null, null, new() { new(item6, "عميل مرتجع", "قطعة", 1m, 6m, 10m, 0m, oConc.inv, oConc.line) }, 0m, 0m, 60m, "")));
+    Thread.Sleep(400);
+    Check("concurrent return waits for other writer (BEGIN IMMEDIATE)", !concTask.IsCompleted);
+    Ext("COMMIT");
+    Check("concurrent excess return rejected after re-check inside transaction", concTask.Result);
+}
+Check("total returned never exceeds sold under concurrency (6 of 10)", Db.ReturnedQty(oConc.line) == 6m);
+// مرتجعان متزامنان داخل العملية: واحد فقط ينجح
+var concSale2 = Db.CreateInvoice("بيع", custC, null, new() { new(item6, "عميل مرتجع", "قطعة", 1m, 10m, 10m, 0m) }, 0m, 0m, 100m, "");
+var oConc2 = OrigOf(concSale2.number, item6);
+var t1 = Task.Run(() => Throws(() => Db.CreateInvoice("ترجيع", null, null, new() { new(item6, "عميل مرتجع", "قطعة", 1m, 6m, 10m, 0m, oConc2.inv, oConc2.line) }, 0m, 0m, 60m, "")));
+var t2 = Task.Run(() => Throws(() => Db.CreateInvoice("ترجيع", null, null, new() { new(item6, "عميل مرتجع", "قطعة", 1m, 6m, 10m, 0m, oConc2.inv, oConc2.line) }, 0m, 0m, 60m, "")));
+Task.WaitAll(t1, t2);
+Check("two concurrent returns 6+6 of sold 10: exactly one succeeds, returned=6",
+    t1.Result != t2.Result && Db.ReturnedQty(oConc2.line) == 6m);
 // إعادة تشغيل على نفس القاعدة المؤقتة بمعرّفات متغيرة
 decimal stockItemBefore = Db.ScalarDec("SELECT qty FROM stock_balances WHERE item_id=$0", item);
 decimal custBalBefore = Db.CustBalance(cust);

@@ -460,13 +460,24 @@ class PosForm : Form
             {
                 if (string.IsNullOrWhiteSpace(origInvoice.Text))
                     throw new Exception("ادخل رقم فاتورة البيع الأصلية لربط المرتجع بسطرها الأصلي");
+                // تحديد سطر البيع الأصلي صراحة: إن تكرر الصنف في الفاتورة الأصلية
+                // بأسعار/تكاليف مختلفة يعرض للمستخدم اختيار السطر المقصود، لا اختيار تلقائي.
+                var allocated = new Dictionary<long, decimal>();
                 saveLines = lines.Select(l =>
                 {
-                    var o = Db.FindReturnableLine(origInvoice.Text, l.ItemId, l.Qty * l.Pack);
-                    return l with { OrigInvoiceId = o.invoiceId, OrigLineId = o.lineId };
+                    decimal need = l.Qty * l.Pack;
+                    var cands = Db.ReturnCandidates(origInvoice.Text, l.ItemId, need)
+                        .Where(c => c.RemainingBase - allocated.GetValueOrDefault(c.LineId) >= need).ToList();
+                    if (cands.Count == 0)
+                        throw new Exception("لا توجد كمية قابلة للإرجاع لهذا الصنف في الفاتورة الأصلية: " + l.Name);
+                    var chosen = cands.Count == 1 ? cands[0] : ChooseOrigLine(l, cands);
+                    allocated[chosen.LineId] = allocated.GetValueOrDefault(chosen.LineId) + need;
+                    return l with { OrigInvoiceId = chosen.InvoiceId, OrigLineId = chosen.LineId };
                 }).ToList();
             }
-            var r = Db.CreateInvoice(kind, cashId, null, saveLines, 0m, Ui.NumD(dpct), pay, "", payMethod.Text);
+            // المرتجع لا يُمرَّر له «عميل نقدي»: Db يشتق عميله من فاتورة البيع الأصلية تلقائياً
+            // (فاتورة باسم عميل ترتبط به، وفاتورة نقطة بيع ترتبط بعميلها النقدي الأصلي).
+            var r = Db.CreateInvoice(kind, kind == "ترجيع" ? null : cashId, null, saveLines, 0m, Ui.NumD(dpct), pay, "", payMethod.Text);
             msg.Text = $"تم الترحيل {r.number} — الصافي {r.net:0.000} ✔";
             Ui.PrintText(kind == "ترجيع" ? "إيصال ارتجاع" : "إيصال بيع",
                 $"رقم الفاتورة {r.number}\n" +
@@ -475,6 +486,25 @@ class PosForm : Form
             lines.Clear(); paid.Text = "0"; Calc();
         }
         catch (Exception ex) { msg.Text = Ui.Err(ex); }
+    }
+    // اختيار صريح لسطر البيع الأصلي عند تكرار الصنف بأسعار/تكاليف مختلفة
+    Db.ReturnCandidate ChooseOrigLine(Db.Line l, List<Db.ReturnCandidate> cands)
+    {
+        using var dlg = new Form
+        {
+            Text = "حدّد سطر البيع الأصلي — " + l.Name, Width = 640, Height = 380,
+            RightToLeft = RightToLeft.Yes, StartPosition = FormStartPosition.CenterParent,
+            Font = new Font("Segoe UI", 11, FontStyle.Bold)
+        };
+        var list = new ListBox { Dock = DockStyle.Fill };
+        foreach (var c in cands)
+            list.Items.Add($"سطر {c.LineId}: كمية مباعة {c.Qty:0.###} {c.Unit} (عبوة {c.Pack:0.###})، سعر {c.Price:0.000}، تكلفة تاريخية {c.Cost:0.000}، متبقٍ قابل للإرجاع {c.RemainingBase:0.###}");
+        list.SelectedIndex = 0;
+        var ok = new Button { Text = "اعتماد هذا السطر", Dock = DockStyle.Bottom, Height = 48, DialogResult = DialogResult.OK };
+        dlg.Controls.Add(list); dlg.Controls.Add(ok); dlg.AcceptButton = ok;
+        if (dlg.ShowDialog(this) != DialogResult.OK)
+            throw new Exception("أُلغي المرتجع: لم يُحدَّد سطر البيع الأصلي المقصود");
+        return cands[list.SelectedIndex];
     }
 }
 

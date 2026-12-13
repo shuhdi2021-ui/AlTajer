@@ -22,6 +22,7 @@ public static class Db
         else if (overrideDir == null && !File.Exists(DbPath) && File.Exists(oldDb)) File.Copy(oldDb, DbPath);
         conn = new SqliteConnection($"Data Source={DbPath}");
         conn.Open();
+        Exec("PRAGMA busy_timeout=5000"); // انتظار كاتب متزامن ثم إعادة الفحص داخل المعاملة
         Exec(Schema);
         Exec("INSERT OR IGNORE INTO users(name,password,role) VALUES('مدير','1234','مدير')");
         Exec("INSERT OR IGNORE INTO warehouses(name) VALUES('مخزن 1')");
@@ -291,29 +292,59 @@ public static class Db
             t += Dec(r["qty"]) * Dec(r["pack_qty"]);
         return Money(t);
     }
-    // إيجاد سطر قابل للإرجاع في فاتورة بيع أصلية برقمها لصنف وكمية أساسية مطلوبة
-    public static (long invoiceId, long lineId) FindReturnableLine(string origNumber, long itemId, decimal baseQty)
+    // سطر بيع أصلي مرشح للإرجاع، ببياناته التاريخية والمتبقي القابل للإرجاع
+    public record ReturnCandidate(long InvoiceId, long LineId, long? CustomerId, string Unit,
+        decimal Qty, decimal Pack, decimal Price, decimal Cost, decimal SoldBase,
+        decimal ReturnedBase, decimal RemainingBase);
+    // كل أسطر الصنف في فاتورة البيع الأصلية التي فيها كمية متبقية تكفي المطلوب.
+    // لا اختيار تلقائي عند التعدد: المتصل (الواجهة) يعرضها للمستخدم ليحدد السطر المقصود.
+    public static List<ReturnCandidate> ReturnCandidates(string origNumber, long itemId, decimal baseQty)
     {
-        var inv = Table("SELECT id,kind FROM invoices WHERE number=$0", origNumber?.Trim() ?? "");
+        var inv = Table("SELECT id,kind,customer_id FROM invoices WHERE number=$0", origNumber?.Trim() ?? "");
         if (inv.Rows.Count == 0) throw new Exception("فاتورة البيع الأصلية غير موجودة: " + origNumber);
         string k = inv.Rows[0]["kind"].ToString();
         if (k != "بيع" && k != "نقطة بيع") throw new Exception("الفاتورة الأصلية ليست فاتورة بيع");
         long invId = Convert.ToInt64(inv.Rows[0]["id"]);
-        foreach (DataRow r in Table("SELECT id,qty,pack_qty FROM invoice_lines WHERE invoice_id=$0 AND item_id=$1 ORDER BY id", invId, itemId).Rows)
+        long? cust = inv.Rows[0]["customer_id"] is DBNull ? null : Convert.ToInt64(inv.Rows[0]["customer_id"]);
+        var list = new List<ReturnCandidate>();
+        foreach (DataRow r in Table("SELECT id,unit,qty,pack_qty,price,cost FROM invoice_lines WHERE invoice_id=$0 AND item_id=$1 ORDER BY id", invId, itemId).Rows)
         {
             long lid = Convert.ToInt64(r["id"]);
             decimal sold = Dec(r["qty"]) * Dec(r["pack_qty"]);
-            if (ReturnedQty(lid) + baseQty <= sold) return (invId, lid);
+            decimal prev = ReturnedQty(lid);
+            if (prev + baseQty <= sold)
+                list.Add(new ReturnCandidate(invId, lid, cust, r["unit"]?.ToString() ?? "قطعة",
+                    Dec(r["qty"]), Dec(r["pack_qty"]), Dec(r["price"]), Dec(r["cost"]),
+                    sold, prev, Money(sold - prev)));
         }
-        throw new Exception("لا توجد كمية قابلة للإرجاع لهذا الصنف في الفاتورة الأصلية (بيعت أو أُرجعت بالكامل)");
+        return list;
     }
+    // إيجاد سطر قابل للإرجاع فقط إن كان وحيداً بلا غموض؛ تعدد الأسطر المؤهلة
+    // (صنف مكرر بأسعار/تكاليف مختلفة) يُرفض حتى يُحدَّد السطر المقصود صراحة.
+    public static (long invoiceId, long lineId) FindReturnableLine(string origNumber, long itemId, decimal baseQty)
+    {
+        var c = ReturnCandidates(origNumber, itemId, baseQty);
+        if (c.Count == 0)
+            throw new Exception("لا توجد كمية قابلة للإرجاع لهذا الصنف في الفاتورة الأصلية (بيعت أو أُرجعت بالكامل)");
+        if (c.Count > 1)
+            throw new Exception("الصنف مكرر في فاتورة البيع الأصلية في أكثر من سطر مؤهل للإرجاع؛ حدّد سطر البيع الأصلي المقصود صراحة حتى لا تُعتمد تكلفة تاريخية غير صحيحة");
+        return (c[0].InvoiceId, c[0].LineId);
+    }
+    static readonly object InvoiceLock = new();
     public static (string number, decimal net, decimal remaining, decimal tax) CreateInvoice(
         string kind, long? custId, long? supId, List<Line> lines,
         decimal discount, decimal discountPct, decimal paid, string notes, string payMethod = "نقدي")
     {
+      // قفل داخل العملية (اتصال واحد مشترك) + BEGIN IMMEDIATE ضد العمليات الأخرى:
+      // فحص المخزون وكمية المرتجع المتبقية والترقيم والحفظ كلها داخل معاملة واحدة،
+      // فلا يستطيع مرتجعان متزامنان تجاوز الكمية المباعة معاً.
+      lock (InvoiceLock)
+      {
         if (!PayMethods.Contains(payMethod)) throw new Exception("طريقة الدفع غير صحيحة");
         if (payMethod == "آجل" && paid != 0)
             throw new Exception("الدفع الآجل يعني بلا مدفوع الآن؛ اجعل المدفوع صفراً أو اختر طريقة دفع أخرى");
+        Exec("BEGIN IMMEDIATE");
+        try {
         var calc = CalcInvoice(lines, discount, discountPct, paid);
         // تجميع الأسطر المكررة قبل فحص المخزون
         if (kind == "بيع" || kind == "نقطة بيع" || kind == "إرجاع شراء")
@@ -343,9 +374,15 @@ public static class Db
                     throw new Exception("فاتورة البيع الأصلية لا تطابق سطر البيع الأصلي");
                 if (g.Any(l => l.ItemId != Convert.ToInt64(orow["item_id"])))
                     throw new Exception("صنف المرتجع لا يطابق صنف سطر البيع الأصلي");
-                if (custId != null && orow["customer_id"] is not DBNull
-                    && Convert.ToInt64(orow["customer_id"]) != custId.Value)
+                // عميل المرتجع هو عميل فاتورة البيع الأصلية تلقائياً (لا «عميل نقدي» للجميع):
+                // إن لم يُمرَّر عميل يُشتق من الأصلية، وإن مُرِّر عميل مختلف يُرفض.
+                // فاتورة نقطة بيع عميلها الأصلي «عميل نقدي» فيرتبط بها كما هي.
+                long? origCust = orow["customer_id"] is DBNull ? null : Convert.ToInt64(orow["customer_id"]);
+                if (custId != null && origCust != null && origCust.Value != custId.Value)
                     throw new Exception("عميل المرتجع لا يطابق عميل فاتورة البيع الأصلية");
+                if (custId == null) custId = origCust;
+                else if (origCust != null && custId.Value != origCust.Value)
+                    throw new Exception("أسطر المرتجع مرتبطة بفواتير أصلية لعملاء مختلفين");
                 decimal soldBase = Dec(orow["qty"]) * Dec(orow["pack_qty"]);
                 decimal newBase = g.Sum(l => l.Qty * l.Pack);
                 decimal prev = ReturnedQty(g.Key.Value);
@@ -354,6 +391,9 @@ public static class Db
                 origCost[g.Key.Value] = Dec(orow["cost"]);
             }
         }
+        // فاتورة أصلية بلا عميل مسجل (بيانات قديمة): يُربط المرتجع بـ«عميل نقدي» صراحة
+        if (kind == "ترجيع" && custId == null)
+            custId = ScalarLong("SELECT id FROM customers WHERE name='عميل نقدي'");
         decimal costTotal = 0m;
         if (kind == "بيع" || kind == "نقطة بيع")
             foreach (var l in lines)
@@ -362,8 +402,6 @@ public static class Db
         string number = prefix + (ScalarLong(
             "SELECT COALESCE(MAX(CAST(substr(number,3) AS INTEGER)),0) FROM invoices WHERE number LIKE $0", prefix + "%") + 1).ToString("D7");
         string today = DateTime.Today.ToString("yyyy-MM-dd");
-        Exec("BEGIN");
-        try {
         long invId = Insert(@"INSERT INTO invoices(number,kind,doc_date,customer_id,supplier_id,warehouse_id,
             total,discount,discount_pct,net,paid,remaining,cost_total,notes,user_name,tax_amount,tax_pct_applied)
             VALUES($0,$1,$2,$3,$4,1,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15)",
@@ -415,6 +453,7 @@ public static class Db
         Exec("COMMIT");
         return (number, calc.Net, calc.Remaining, calc.TaxAmount);
         } catch { try { Exec("ROLLBACK"); } catch { } throw; }
+      }
     }
 
     public static string CurrentUser = "مدير";
@@ -444,7 +483,7 @@ public static class Db
         }
         conn.Close();
         File.Copy(path, DbPath, true);
-        conn = new SqliteConnection($"Data Source={DbPath}"); conn.Open();
+        conn = new SqliteConnection($"Data Source={DbPath}"); conn.Open(); Exec("PRAGMA busy_timeout=5000");
         Audit("استعادة نسخة احتياطية", path);
     }
     const string Schema = @"
