@@ -1,0 +1,256 @@
+using Microsoft.Data.Sqlite;
+using System.Data;
+
+public static class Db
+{
+    public static string DirPath = Path.Combine(
+        Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "AlTajer");
+    public static string DbPath = Path.Combine(DirPath, "altajer.db");
+    static SqliteConnection conn;
+
+    public static void Init()
+    {
+        Directory.CreateDirectory(DirPath);
+        // ترحيل قاعدة النسخة التجريبية إن وجدت بجانب البرنامج ولم توجد قاعدة بيانات بعد
+        var oldDb = Path.Combine(AppContext.BaseDirectory, "delphi.db");
+        var prevDir = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "Delphi", "delphi.db");
+        if (!File.Exists(DbPath) && File.Exists(prevDir)) File.Copy(prevDir, DbPath);
+        else if (!File.Exists(DbPath) && File.Exists(oldDb)) File.Copy(oldDb, DbPath);
+        conn = new SqliteConnection($"Data Source={DbPath}");
+        conn.Open();
+        Exec(Schema);
+        Exec("INSERT OR IGNORE INTO users(name,password,role) VALUES('مدير','1234','مدير')");
+        Exec("INSERT OR IGNORE INTO warehouses(name) VALUES('مخزن 1')");
+        Exec("INSERT OR IGNORE INTO item_groups(name) VALUES('مواد غذائية')");
+        Exec("INSERT INTO customers(name,type) SELECT 'عميل نقدي','قطاعي' WHERE NOT EXISTS(SELECT 1 FROM customers WHERE name='عميل نقدي')");
+        Exec("INSERT OR IGNORE INTO settings(key,value) VALUES('cash_opening','1000')");
+        foreach (var col in new[] { "permissions TEXT DEFAULT ''", "active INTEGER DEFAULT 1" })
+        { try { Exec($"ALTER TABLE users ADD COLUMN {col}"); } catch { } }
+        Exec("UPDATE users SET role='المدير العام',permissions='*',active=1 WHERE name='مدير'");
+        foreach (var kv in new Dictionary<string,string>{
+            ["company_name"]="منظومة التاجر للمبيعات والمخزون والحسابات",["currency"]="د.ل",
+            ["tax_pct"]="0",["invoice_prefix"]="97",["thermal_printer"]="",["a4_printer"]="",
+            ["company_phone"]="",["company_address"]=""})
+            Exec("INSERT OR IGNORE INTO settings(key,value) VALUES($0,$1)", kv.Key, kv.Value);
+    }
+    public static void Exec(string sql, params object[] args)
+    {
+        using var cmd = conn.CreateCommand(); cmd.CommandText = sql;
+        for (int i = 0; i < args.Length; i++) cmd.Parameters.AddWithValue("$" + i, args[i] ?? DBNull.Value);
+        cmd.ExecuteNonQuery();
+    }
+    public static long Insert(string sql, params object[] args)
+    {
+        Exec(sql, args);
+        return ScalarLong("SELECT last_insert_rowid()");
+    }
+    public static double Scalar(string sql, params object[] args)
+    {
+        using var cmd = conn.CreateCommand(); cmd.CommandText = sql;
+        for (int i = 0; i < args.Length; i++) cmd.Parameters.AddWithValue("$" + i, args[i] ?? DBNull.Value);
+        var v = cmd.ExecuteScalar();
+        return v == null || v is DBNull ? 0 : Convert.ToDouble(v);
+    }
+    public static long ScalarLong(string sql, params object[] args) => (long)Scalar(sql, args);
+    public static DataTable Table(string sql, params object[] args)
+    {
+        using var cmd = conn.CreateCommand(); cmd.CommandText = sql;
+        for (int i = 0; i < args.Length; i++) cmd.Parameters.AddWithValue("$" + i, args[i] ?? DBNull.Value);
+        var dt = new DataTable();
+        using var r = cmd.ExecuteReader();
+        for (int i = 0; i < r.FieldCount; i++) dt.Columns.Add(r.GetName(i), typeof(object));
+        while (r.Read())
+        {
+            var row = dt.NewRow();
+            for (int i = 0; i < r.FieldCount; i++) row[i] = r.IsDBNull(i) ? DBNull.Value : r.GetValue(i);
+            dt.Rows.Add(row);
+        }
+        return dt;
+    }
+    public static void AdjustStock(long item, double qty, string kind, string refNo)
+    {
+        Exec(@"INSERT INTO stock_balances(item_id,warehouse_id,qty) VALUES($0,1,$1)
+               ON CONFLICT(item_id,warehouse_id) DO UPDATE SET qty=qty+excluded.qty", item, qty);
+        Exec("INSERT INTO stock_movements(item_id,warehouse_id,qty,kind,ref,doc_date) VALUES($0,1,$1,$2,$3,$4)",
+            item, qty, kind, refNo, DateTime.Today.ToString("yyyy-MM-dd"));
+    }
+    public static double CustBalance(long id) =>
+        Scalar("SELECT opening_balance FROM customers WHERE id=$0", id)
+        + Scalar("SELECT COALESCE(SUM(remaining),0) FROM invoices WHERE customer_id=$0 AND kind IN('بيع','نقطة بيع')", id)
+        - Scalar("SELECT COALESCE(SUM(remaining),0) FROM invoices WHERE customer_id=$0 AND kind='ترجيع'", id)
+        - Scalar("SELECT COALESCE(SUM(amount),0) FROM payments WHERE account_kind='عميل' AND account_id=$0 AND ref LIKE 'سند%'", id);
+    public static double SupBalance(long id) =>
+        Scalar("SELECT opening_balance FROM suppliers WHERE id=$0", id)
+        + Scalar("SELECT COALESCE(SUM(remaining),0) FROM invoices WHERE supplier_id=$0 AND kind='شراء'", id)
+        - Scalar("SELECT COALESCE(SUM(remaining),0) FROM invoices WHERE supplier_id=$0 AND kind='إرجاع شراء'", id)
+        - Scalar("SELECT COALESCE(SUM(amount),0) FROM payments WHERE account_kind='مورد' AND account_id=$0 AND ref LIKE 'سند%'", id);
+    public static (double opening, double receipts, double payments, double expCash, double movement, double closing) Cash()
+    {
+        double open = Scalar("SELECT CAST(value AS REAL) FROM settings WHERE key='cash_opening'");
+        double rec = Scalar("SELECT COALESCE(SUM(amount),0) FROM payments WHERE method='نقدي' AND direction='قبض'");
+        double pay = Scalar("SELECT COALESCE(SUM(amount),0) FROM payments WHERE method='نقدي' AND direction='صرف'");
+        double exp = Scalar("SELECT COALESCE(SUM(amount),0) FROM expenses WHERE method='نقدي'");
+        double move = rec - pay - exp;
+        return (open, rec, pay, exp, move, open + move);
+    }
+
+    public record Line(long ItemId, string Name, string Unit, double Pack, double Qty, double Price, double LineDiscount);
+    public static (string number, double net, double remaining) CreateInvoice(
+        string kind, long? custId, long? supId, List<Line> lines,
+        double discount, double discountPct, double paid, string notes)
+    {
+        if (lines.Count == 0) throw new Exception("فاتورة بلا أصناف");
+        if (discount < 0 || discountPct < 0 || discountPct > 100 || paid < 0)
+            throw new Exception("قيم الخصم أو المدفوع غير صحيحة");
+        foreach (var l in lines)
+            if (l.Qty <= 0 || l.Pack <= 0 || l.Price < 0 || l.LineDiscount < 0 || l.LineDiscount > l.Qty * l.Price)
+                throw new Exception("كمية أو سعر غير صحيح في سطر: " + l.Name);
+        // تجميع الأسطر المكررة قبل فحص المخزون
+        if (kind == "بيع" || kind == "نقطة بيع")
+            foreach (var g in lines.GroupBy(l => l.ItemId))
+            {
+                double have = Scalar("SELECT qty FROM stock_balances WHERE item_id=$0 AND warehouse_id=1", g.Key);
+                if (g.Sum(l => l.Qty * l.Pack) > have + 1e-9)
+                    throw new Exception($"الكمية أكبر من المخزون: {g.First().Name} المتاح {have:0.###}");
+            }
+        double total = 0, costTotal = 0;
+        foreach (var l in lines)
+        {
+            total += l.Qty * l.Price - l.LineDiscount;
+            double cost = Scalar("SELECT cost FROM items WHERE id=$0", l.ItemId);
+            if (kind == "بيع" || kind == "نقطة بيع")
+            {
+                double have = Scalar("SELECT qty FROM stock_balances WHERE item_id=$0 AND warehouse_id=1", l.ItemId);
+                if (l.Qty * l.Pack > have + 1e-9)
+                    throw new Exception($"الكمية أكبر من المخزون: {l.Name} المتاح {have:0.###}");
+                costTotal += l.Qty * l.Pack * cost;
+            }
+        }
+        double net = (total - discount) * (1 - discountPct / 100);
+        double remaining = net - paid;
+        string prefix = kind switch { "شراء" => "91", "ترجيع" => "93", "إرجاع شراء" => "92", _ => "97" };
+        string number = prefix + (ScalarLong(
+            "SELECT COALESCE(MAX(CAST(substr(number,3) AS INTEGER)),0) FROM invoices WHERE number LIKE $0", prefix + "%") + 1).ToString("D7");
+        string today = DateTime.Today.ToString("yyyy-MM-dd");
+        Exec("BEGIN");
+        try {
+        long invId = Insert(@"INSERT INTO invoices(number,kind,doc_date,customer_id,supplier_id,warehouse_id,
+            total,discount,discount_pct,net,paid,remaining,cost_total,notes,user_name)
+            VALUES($0,$1,$2,$3,$4,1,$5,$6,$7,$8,$9,$10,$11,$12,$13)",
+            number, kind, today, custId, supId, total, discount, discountPct, net, paid, remaining, costTotal, notes, CurrentUser);
+        foreach (var l in lines)
+        {
+            double cost = Scalar("SELECT cost FROM items WHERE id=$0", l.ItemId);
+            Exec(@"INSERT INTO invoice_lines(invoice_id,item_id,unit,pack_qty,qty,price,line_discount,value,cost)
+                   VALUES($0,$1,$2,$3,$4,$5,$6,$7,$8)",
+                invId, l.ItemId, l.Unit, l.Pack, l.Qty, l.Price, l.LineDiscount, l.Qty * l.Price - l.LineDiscount, cost);
+            double baseQty = l.Qty * l.Pack;
+            switch (kind)
+            {
+                case "شراء":
+                    double oldQty = Scalar("SELECT qty FROM stock_balances WHERE item_id=$0 AND warehouse_id=1", l.ItemId);
+                    double unitCost = l.Price / l.Pack;
+                    double newCost = oldQty + baseQty > 0 ? (oldQty * cost + baseQty * unitCost) / (oldQty + baseQty) : unitCost;
+                    AdjustStock(l.ItemId, baseQty, "شراء", number);
+                    Exec("UPDATE items SET cost=$0,last_purchase=$1 WHERE id=$2", newCost, unitCost, l.ItemId);
+                    break;
+                case "بيع": case "نقطة بيع":
+                    AdjustStock(l.ItemId, -baseQty, "بيع", number);
+                    Exec("UPDATE items SET last_sale=$0 WHERE id=$1", l.Price / l.Pack, l.ItemId);
+                    break;
+                case "ترجيع":
+                    AdjustStock(l.ItemId, baseQty, "مرتجع بيع", number);
+                    costTotal += baseQty * cost;
+                    break;
+                case "إرجاع شراء":
+                    AdjustStock(l.ItemId, -baseQty, "مرتجع شراء", number);
+                    break;
+            }
+        }
+        if (kind == "ترجيع") Exec("UPDATE invoices SET cost_total=$0 WHERE id=$1", costTotal, invId);
+        if (paid != 0)
+        {
+            string dir = kind is "بيع" or "نقطة بيع" or "إرجاع شراء" ? "قبض" : "صرف";
+            string acct = custId != null ? "عميل" : supId != null ? "مورد" : "خزينة";
+            Exec("INSERT INTO payments(account_kind,account_id,amount,method,doc_date,ref,direction) VALUES($0,$1,$2,'نقدي',$3,$4,$5)",
+                acct, custId ?? supId, paid, today, number, dir);
+        }
+        Audit("فاتورة " + kind, number);
+        Exec("COMMIT");
+        return (number, net, remaining);
+        } catch { try { Exec("ROLLBACK"); } catch { } throw; }
+    }
+
+    public static string CurrentUser = "مدير";
+    public static string CurrentPerms = "*";
+    public static bool Can(string perm) =>
+        CurrentPerms == "*" || CurrentPerms.Split(',').Contains(perm);
+    public static void Audit(string action, string detail) =>
+        Exec("INSERT INTO audit_log(user_name,action,detail) VALUES($0,$1,$2)", CurrentUser, action, detail);
+    public static string GetSetting(string key) =>
+        Table("SELECT value FROM settings WHERE key=$0", key) is { Rows.Count: > 0 } dt ? dt.Rows[0][0].ToString() : "";
+    public static void SetSetting(string key, string value) =>
+        Exec("INSERT INTO settings(key,value) VALUES($0,$1) ON CONFLICT(key) DO UPDATE SET value=excluded.value", key, value);
+    public static void Backup(string path)
+    {
+        if (File.Exists(path)) File.Delete(path);
+        Exec("VACUUM INTO $0", path);
+        Audit("نسخ احتياطي", path);
+    }
+    public static void Restore(string path)
+    {
+        using (var test = new SqliteConnection($"Data Source={path};Mode=ReadOnly"))
+        {
+            test.Open();
+            using var c = test.CreateCommand(); c.CommandText = "PRAGMA integrity_check";
+            if (c.ExecuteScalar()?.ToString() != "ok")
+                throw new Exception("الملف المختار ليس نسخة احتياطية سليمة");
+        }
+        conn.Close();
+        File.Copy(path, DbPath, true);
+        conn = new SqliteConnection($"Data Source={DbPath}"); conn.Open();
+        Audit("استعادة نسخة احتياطية", path);
+    }
+    const string Schema = @"
+CREATE TABLE IF NOT EXISTS users(id INTEGER PRIMARY KEY, name TEXT UNIQUE, password TEXT, role TEXT);
+CREATE TABLE IF NOT EXISTS employees(id INTEGER PRIMARY KEY, name TEXT, phone TEXT, job TEXT, user_id INTEGER);
+CREATE TABLE IF NOT EXISTS item_groups(id INTEGER PRIMARY KEY, name TEXT UNIQUE);
+CREATE TABLE IF NOT EXISTS manufacturers(id INTEGER PRIMARY KEY, name TEXT UNIQUE);
+CREATE TABLE IF NOT EXISTS warehouses(id INTEGER PRIMARY KEY, name TEXT UNIQUE);
+CREATE TABLE IF NOT EXISTS items(id INTEGER PRIMARY KEY, code TEXT, name TEXT, alt_name TEXT,
+ group_id INTEGER, manufacturer_id INTEGER, base_unit TEXT DEFAULT 'قطعة', barcode TEXT,
+ cost REAL DEFAULT 0, last_purchase REAL DEFAULT 0, last_sale REAL DEFAULT 0,
+ price_retail REAL DEFAULT 0, price_wholesale1 REAL DEFAULT 0, price_wholesale2 REAL DEFAULT 0,
+ profit_pct REAL DEFAULT 0, min_qty REAL DEFAULT 0, return_value REAL DEFAULT 0,
+ exchange_rate REAL DEFAULT 1, active INTEGER DEFAULT 1, image TEXT, expiry TEXT);
+CREATE TABLE IF NOT EXISTS item_units(id INTEGER PRIMARY KEY, item_id INTEGER, unit TEXT,
+ barcode TEXT UNIQUE, pack_qty REAL DEFAULT 1, sale_price REAL DEFAULT 0);
+CREATE TABLE IF NOT EXISTS customers(id INTEGER PRIMARY KEY, name TEXT, type TEXT DEFAULT 'قطاعي',
+ phone TEXT, email TEXT, address TEXT, region TEXT, governorate TEXT, classification TEXT,
+ opening_balance REAL DEFAULT 0, credit_limit REAL DEFAULT 0, stopped INTEGER DEFAULT 0,
+ stop_from TEXT, notes TEXT);
+CREATE TABLE IF NOT EXISTS suppliers(id INTEGER PRIMARY KEY, name TEXT, phone TEXT, address TEXT,
+ opening_balance REAL DEFAULT 0, notes TEXT);
+CREATE TABLE IF NOT EXISTS assets(id INTEGER PRIMARY KEY, name TEXT, value REAL DEFAULT 0, notes TEXT);
+CREATE TABLE IF NOT EXISTS bank_accounts(id INTEGER PRIMARY KEY, name TEXT, opening_balance REAL DEFAULT 0);
+CREATE TABLE IF NOT EXISTS invoices(id INTEGER PRIMARY KEY, number TEXT UNIQUE, kind TEXT,
+ doc_date TEXT, customer_id INTEGER, supplier_id INTEGER, warehouse_id INTEGER DEFAULT 1,
+ total REAL DEFAULT 0, discount REAL DEFAULT 0, discount_pct REAL DEFAULT 0, net REAL DEFAULT 0,
+ paid REAL DEFAULT 0, remaining REAL DEFAULT 0, cost_total REAL DEFAULT 0,
+ status TEXT DEFAULT 'مرحّلة', notes TEXT, user_name TEXT);
+CREATE TABLE IF NOT EXISTS invoice_lines(id INTEGER PRIMARY KEY, invoice_id INTEGER, item_id INTEGER,
+ unit TEXT, pack_qty REAL DEFAULT 1, qty REAL, price REAL, line_discount REAL DEFAULT 0,
+ value REAL, cost REAL DEFAULT 0);
+CREATE TABLE IF NOT EXISTS stock_movements(id INTEGER PRIMARY KEY, item_id INTEGER, warehouse_id INTEGER,
+ qty REAL, kind TEXT, ref TEXT, doc_date TEXT);
+CREATE TABLE IF NOT EXISTS stock_balances(item_id INTEGER, warehouse_id INTEGER, qty REAL DEFAULT 0,
+ PRIMARY KEY(item_id, warehouse_id));
+CREATE TABLE IF NOT EXISTS payments(id INTEGER PRIMARY KEY, account_kind TEXT, account_id INTEGER,
+ amount REAL, method TEXT DEFAULT 'نقدي', doc_date TEXT, ref TEXT, direction TEXT);
+CREATE TABLE IF NOT EXISTS expenses(id INTEGER PRIMARY KEY, exp_type TEXT, amount REAL,
+ method TEXT DEFAULT 'نقدي', doc_date TEXT, notes TEXT);
+CREATE TABLE IF NOT EXISTS bank_movements(id INTEGER PRIMARY KEY, bank_id INTEGER, amount REAL,
+ kind TEXT, doc_date TEXT, notes TEXT);
+CREATE TABLE IF NOT EXISTS audit_log(id INTEGER PRIMARY KEY, user_name TEXT, action TEXT, detail TEXT, ts TEXT DEFAULT CURRENT_TIMESTAMP);
+CREATE TABLE IF NOT EXISTS settings(key TEXT PRIMARY KEY, value TEXT);";
+}
