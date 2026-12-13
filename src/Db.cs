@@ -374,15 +374,14 @@ public static class Db
                     throw new Exception("فاتورة البيع الأصلية لا تطابق سطر البيع الأصلي");
                 if (g.Any(l => l.ItemId != Convert.ToInt64(orow["item_id"])))
                     throw new Exception("صنف المرتجع لا يطابق صنف سطر البيع الأصلي");
-                // عميل المرتجع هو عميل فاتورة البيع الأصلية تلقائياً (لا «عميل نقدي» للجميع):
-                // إن لم يُمرَّر عميل يُشتق من الأصلية، وإن مُرِّر عميل مختلف يُرفض.
-                // فاتورة نقطة بيع عميلها الأصلي «عميل نقدي» فيرتبط بها كما هي.
+                // عميل المرتجع يطابق عميل فاتورة البيع الأصلية دائماً: الأصلية بلا عميل
+                // مسجل مرجعها «عميل نقدي»، ويُرفض تمرير أي عميل مختلف عن المرجعي،
+                // كما يُرفض جمع أسطر من أصول بعملاء مرجعيين مختلفين (بلا عميل + مسجل).
                 long? origCust = orow["customer_id"] is DBNull ? null : Convert.ToInt64(orow["customer_id"]);
-                if (custId != null && origCust != null && origCust.Value != custId.Value)
+                long refCust = origCust ?? ScalarLong("SELECT id FROM customers WHERE name='عميل نقدي'");
+                if (custId != null && custId.Value != refCust)
                     throw new Exception("عميل المرتجع لا يطابق عميل فاتورة البيع الأصلية");
-                if (custId == null) custId = origCust;
-                else if (origCust != null && custId.Value != origCust.Value)
-                    throw new Exception("أسطر المرتجع مرتبطة بفواتير أصلية لعملاء مختلفين");
+                custId = refCust;
                 decimal soldBase = Dec(orow["qty"]) * Dec(orow["pack_qty"]);
                 decimal newBase = g.Sum(l => l.Qty * l.Pack);
                 decimal prev = ReturnedQty(g.Key.Value);

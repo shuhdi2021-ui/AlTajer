@@ -295,6 +295,45 @@ var t2 = Task.Run(() => Throws(() => Db.CreateInvoice("ترجيع", null, null, 
 Task.WaitAll(t1, t2);
 Check("two concurrent returns 6+6 of sold 10: exactly one succeeds, returned=6",
     t1.Result != t2.Result && Db.ReturnedQty(oConc2.line) == 6m);
+// ===== نقطتا مراجعة 72f2285: عميل مرجعي للأصلية بلا عميل، وعدم تحديد تلقائي =====
+// أصلية بلا عميل مسجل: مرجعها «عميل نقدي»؛ تمرير عميل مسجل مرفوض، وتمرير نقدي مقبول
+var noCustSale = Db.CreateInvoice("بيع", null, null, new() { new(item6, "عميل مرتجع", "قطعة", 1m, 10m, 10m, 0m) }, 0m, 0m, 100m, "");
+var oNoCust = OrigOf(noCustSale.number, item6);
+Check("original without customer + registered customer passed: rejected", Throws(() =>
+    Db.CreateInvoice("ترجيع", custC, null, new() { new(item6, "عميل مرتجع", "قطعة", 1m, 1m, 10m, 0m, oNoCust.inv, oNoCust.line) }, 0m, 0m, 10m, "")));
+var retNoCust = Db.CreateInvoice("ترجيع", cashId, null, new() { new(item6, "عميل مرتجع", "قطعة", 1m, 1m, 10m, 0m, oNoCust.inv, oNoCust.line) }, 0m, 0m, 10m, "");
+Check("original without customer + cash customer passed: accepted and linked to cash",
+    Db.ScalarLong("SELECT customer_id FROM invoices WHERE number=$0", retNoCust.number) == cashId);
+var retNoCust2 = Db.CreateInvoice("ترجيع", null, null, new() { new(item6, "عميل مرتجع", "قطعة", 1m, 1m, 10m, 0m, oNoCust.inv, oNoCust.line) }, 0m, 0m, 10m, "");
+Check("original without customer + no customer passed: derived as cash customer",
+    Db.ScalarLong("SELECT customer_id FROM invoices WHERE number=$0", retNoCust2.number) == cashId);
+// جمع أسطر من أصل بلا عميل (مرجع نقدي) + أصل لعميل مسجل في مرتجع واحد: مرفوض بأي ترتيب
+var regSale2 = Db.CreateInvoice("بيع", custC, null, new() { new(item6, "عميل مرتجع", "قطعة", 1m, 10m, 10m, 0m) }, 0m, 0m, 100m, "");
+var oReg2 = OrigOf(regSale2.number, item6);
+Check("mixed return lines: no-customer original + registered original rejected", Throws(() =>
+    Db.CreateInvoice("ترجيع", null, null, new() {
+        new(item6, "عميل مرتجع", "قطعة", 1m, 1m, 10m, 0m, oNoCust.inv, oNoCust.line),
+        new(item6, "عميل مرتجع", "قطعة", 1m, 1m, 10m, 0m, oReg2.inv, oReg2.line) }, 0m, 0m, 20m, "")));
+Check("mixed return lines reversed order also rejected", Throws(() =>
+    Db.CreateInvoice("ترجيع", null, null, new() {
+        new(item6, "عميل مرتجع", "قطعة", 1m, 1m, 10m, 0m, oReg2.inv, oReg2.line),
+        new(item6, "عميل مرتجع", "قطعة", 1m, 1m, 10m, 0m, oNoCust.inv, oNoCust.line) }, 0m, 0m, 20m, "")));
+Check("rejected mixed returns left quantities unchanged",
+    Db.ReturnedQty(oNoCust.line) == 2m && Db.ReturnedQty(oReg2.line) == 0m);
+// منطق قائمة اختيار السطر آلياً من المصدر: بلا تحديد تلقائي وزر معطل حتى الاختيار
+// (التحقق البصري على ويندوز بلقطة المستخدم)
+string formsPath = new[] {
+    Path.Combine(AppContext.BaseDirectory, "..", "..", "..", "..", "src", "Forms.cs"),
+    Path.Combine(AppContext.BaseDirectory, "..", "..", "..", "..", "native", "Forms.cs"),
+    Path.Combine(Directory.GetCurrentDirectory(), "src", "Forms.cs"),
+    Path.Combine(Directory.GetCurrentDirectory(), "..", "native", "Forms.cs") }
+    .Select(Path.GetFullPath).First(File.Exists);
+string formsSrc = File.ReadAllText(formsPath);
+Check("line-choice dialog: no auto selection, approve disabled until user selects",
+    formsSrc.Contains("list.SelectedIndex = -1")
+    && formsSrc.Contains("Enabled = false")
+    && formsSrc.Contains("ok.Enabled = list.SelectedIndex >= 0")
+    && formsSrc.Contains("list.SelectedIndex < 0"));
 // إعادة تشغيل على نفس القاعدة المؤقتة بمعرّفات متغيرة
 decimal stockItemBefore = Db.ScalarDec("SELECT qty FROM stock_balances WHERE item_id=$0", item);
 decimal custBalBefore = Db.CustBalance(cust);

@@ -499,10 +499,12 @@ class PosForm : Form
         var list = new ListBox { Dock = DockStyle.Fill };
         foreach (var c in cands)
             list.Items.Add($"سطر {c.LineId}: كمية مباعة {c.Qty:0.###} {c.Unit} (عبوة {c.Pack:0.###})، سعر {c.Price:0.000}، تكلفة تاريخية {c.Cost:0.000}، متبقٍ قابل للإرجاع {c.RemainingBase:0.###}");
-        list.SelectedIndex = 0;
-        var ok = new Button { Text = "اعتماد هذا السطر", Dock = DockStyle.Bottom, Height = 48, DialogResult = DialogResult.OK };
+        // بلا أي تحديد تلقائي: المستخدم يختار السطر بنفسه، والاعتماد معطل حتى يختار
+        list.SelectedIndex = -1;
+        var ok = new Button { Text = "اعتماد هذا السطر", Dock = DockStyle.Bottom, Height = 48, DialogResult = DialogResult.OK, Enabled = false };
+        list.SelectedIndexChanged += (s, e) => ok.Enabled = list.SelectedIndex >= 0;
         dlg.Controls.Add(list); dlg.Controls.Add(ok); dlg.AcceptButton = ok;
-        if (dlg.ShowDialog(this) != DialogResult.OK)
+        if (dlg.ShowDialog(this) != DialogResult.OK || list.SelectedIndex < 0)
             throw new Exception("أُلغي المرتجع: لم يُحدَّد سطر البيع الأصلي المقصود");
         return cands[list.SelectedIndex];
     }
