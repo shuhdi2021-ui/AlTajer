@@ -85,17 +85,22 @@ static class Ui
             doc.DefaultPageSettings.PaperSize = new PaperSize("Thermal 80mm", 315, 1100);
         else
             doc.DefaultPageSettings.PaperSize = new PaperSize("A4", 827, 1169);
+        string printer = Db.GetSetting(thermal ? "thermal_printer" : "a4_printer");
+        if (!string.IsNullOrWhiteSpace(printer)) doc.PrinterSettings.PrinterName = printer.Trim();
+        var lines = body.Split('\n'); int idx = 0; bool first = true;
         doc.PrintPage += (s, e) =>
         {
             using var f1 = new Font("Segoe UI", thermal ? 11 : 16, FontStyle.Bold);
             using var f2 = new Font("Segoe UI", thermal ? 10 : 12);
-            float y = 20;
-            e.Graphics.DrawString(title, f1, Brushes.Black, 20, y); y += 40;
-            foreach (var line in body.Split('\n'))
+            float y = e.MarginBounds.Top;
+            if (first) { e.Graphics.DrawString(title, f1, Brushes.Black, e.MarginBounds.Left, y); y += 40; first = false; }
+            float lh = thermal ? 22 : 28;
+            while (idx < lines.Length && y + lh <= e.MarginBounds.Bottom)
             {
-                e.Graphics.DrawString(line, f2, Brushes.Black, 20, y);
-                y += thermal ? 22 : 28;
+                e.Graphics.DrawString(lines[idx++], f2, Brushes.Black, e.MarginBounds.Left, y);
+                y += lh;
             }
+            e.HasMorePages = idx < lines.Length; // لا يضيع أي سطر خارج الصفحة
         };
         using var dlg = new PrintDialog { Document = doc };
         if (dlg.ShowDialog() == DialogResult.OK) doc.Print();
@@ -121,20 +126,20 @@ class LoginForm : Form
         };
         foreach (System.Data.DataRow r in Db.Table("SELECT name FROM users WHERE active=1 ORDER BY id").Rows)
             user.AutoCompleteCustomSource.Add(r["name"].ToString());
-        var pass = new TextBox { Dock = DockStyle.Fill, Text = "1234", Font = new Font("Segoe UI", 15, FontStyle.Bold), TextAlign = HorizontalAlignment.Center };
+        var pass = new TextBox { Dock = DockStyle.Fill, Font = new Font("Segoe UI", 15, FontStyle.Bold), TextAlign = HorizontalAlignment.Center };
         var ok = new Button { Text = "✔ موافق", Dock = DockStyle.Fill, Height = 56, BackColor = Color.FromArgb(31, 168, 74), ForeColor = Color.White, Font = new Font("Segoe UI", 15, FontStyle.Bold) };
         var cancel = new Button { Text = "✖ تراجع", Dock = DockStyle.Fill, Height = 56, BackColor = Color.FromArgb(224, 32, 32), ForeColor = Color.White, Font = new Font("Segoe UI", 15, FontStyle.Bold) };
         ok.Click += (s, e) =>
         {
-            var dt = Db.Table("SELECT permissions,active FROM users WHERE name=$0 AND password=$1", user.Text, pass.Text);
-            if (dt.Rows.Count > 0 && Convert.ToInt64(dt.Rows[0]["active"]) == 1)
+            var login = Db.Login(user.Text.Trim(), pass.Text);
+            if (login is { active: true })
             {
-                Db.CurrentUser = user.Text;
-                Db.CurrentPerms = dt.Rows[0]["permissions"].ToString();
+                Db.CurrentUser = user.Text.Trim();
+                Db.CurrentPerms = login.Value.perms;
                 Db.Audit("تسجيل دخول", "");
                 Hide(); new MainForm().ShowDialog(); Close();
             }
-            else if (dt.Rows.Count > 0) MessageBox.Show("هذا الحساب معطّل", "التاجر", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+            else if (login != null) MessageBox.Show("هذا الحساب معطّل", "التاجر", MessageBoxButtons.OK, MessageBoxIcon.Warning);
             else MessageBox.Show("بيانات دخول غير صحيحة", "التاجر", MessageBoxButtons.OK, MessageBoxIcon.Warning);
         };
         cancel.Click += (s, e) => pass.Clear();
@@ -218,21 +223,22 @@ class MainForm : Form
         var menu = new MenuStrip { RightToLeft = RightToLeft.Yes };
         var menuActions = new Dictionary<string, Action>
         {
-            ["حركة الفواتير"] = () => new ReportForm().ShowDialog(),
-            ["عملاء"] = () => new CustomerForm().ShowDialog(),
-            ["المصروفات"] = () => new ExpenseForm().ShowDialog(),
+            ["حركة الفواتير"] = () => Guard("reports", () => new ReportForm().ShowDialog()),
+            ["عملاء"] = () => Guard("customers", () => new CustomerForm().ShowDialog()),
+            ["المصروفات"] = () => Guard("expenses", () => new ExpenseForm().ShowDialog()),
             ["الأصول"] = () => new SimpleForm("assets", "الأصول").ShowDialog(),
             ["الموظفين"] = () => new SimpleForm("employees", "بطاقة موظف").ShowDialog(),
             ["المعاملات المالية"] = () => new SimpleForm("bank_movements", "حركة المصارف").ShowDialog(),
-            ["التقارير"] = () => new ReportForm().ShowDialog(),
-            ["القوائم"] = () => new ItemForm().ShowDialog(),
-            ["المخزن"] = () => new WarehouseForm().ShowDialog(),
+            ["التقارير"] = () => Guard("reports", () => new ReportForm().ShowDialog()),
+            ["القوائم"] = () => Guard("items", () => new ItemForm().ShowDialog()),
+            ["المخزن"] = () => Guard("items", () => new WarehouseForm().ShowDialog()),
             ["الصلاحيات"] = () => Guard("users", () => new UsersForm().ShowDialog()),
             ["سندات قبض وصرف"] = () => Guard("vouchers", () => new VoucherForm().ShowDialog()),
             ["الإعدادات"] = () => Guard("settings", () => new SettingsForm().ShowDialog()),
-            ["المحاسبة"] = () => new ReportForm().ShowDialog(),
-            ["بنود العمل"] = () => new ItemForm().ShowDialog(),
+            ["المحاسبة"] = () => Guard("profit", () => new ReportForm().ShowDialog()),
+            ["بنود العمل"] = () => Guard("items", () => new ItemForm().ShowDialog()),
             ["حول"] = () => new AboutForm().ShowDialog(),
+            ["إرجاع شراء"] = () => Guard("purchase", () => new InvoiceForm("إرجاع شراء").ShowDialog()),
             ["خدمات الصيانة"] = () => Guard("settings", () => new MaintenanceForm().ShowDialog()),
         };
         foreach (var kv in menuActions)
@@ -254,18 +260,18 @@ class MainForm : Form
             b.Click += (s, e) => { act(); RefreshCash(); };
             tools.Controls.Add(b);
         }
-        Tool("📦\nبطاقة صنف\nF12", () => new ItemForm().ShowDialog());
-        Tool("🛒\nمشتريات (إرجاع)\nF1", () => new InvoiceForm("شراء").ShowDialog());
-        Tool("🧾\nمبيعات\nF2", () => new InvoiceForm("بيع").ShowDialog());
-        Tool("📄\nت.المبيعات\nF3", () => new ReportForm().ShowDialog());
+        Tool("📦\nبطاقة صنف\nF12", () => Guard("items", () => new ItemForm().ShowDialog()));
+        Tool("🛒\nمشتريات (إرجاع)\nF1", () => Guard("purchase", () => new InvoiceForm("شراء").ShowDialog()));
+        Tool("🧾\nمبيعات\nF2", () => Guard("sales", () => new InvoiceForm("بيع").ShowDialog()));
+        Tool("📄\nت.المبيعات\nF3", () => Guard("reports", () => new ReportForm().ShowDialog()));
         Tool("🌍\nمعاملات الاستيراد", () => new SimpleForm("bank_movements", "حركة المصارف").ShowDialog());
-        Tool("👤\nبطاقة عميل", () => new CustomerForm().ShowDialog());
-        Tool("💸\nالمصروفات", () => new ExpenseForm().ShowDialog());
+        Tool("👤\nبطاقة عميل", () => Guard("customers", () => new CustomerForm().ShowDialog()));
+        Tool("💸\nالمصروفات", () => Guard("expenses", () => new ExpenseForm().ShowDialog()));
         Tool("🏢\nالأصول", () => new SimpleForm("assets", "الأصول").ShowDialog());
         Tool("🧑‍💼\nبطاقة موظف", () => new SimpleForm("employees", "بطاقة موظف").ShowDialog());
         Tool("🏦\nحركة المصارف", () => new SimpleForm("bank_movements", "حركة المصارف").ShowDialog());
-        Tool("📊\nالتقرير العام", () => new ReportForm().ShowDialog());
-        Tool("📈\nكشف مبيعات", () => new ReportForm().ShowDialog());
+        Tool("📊\nالتقرير العام", () => Guard("reports", () => new ReportForm().ShowDialog()));
+        Tool("📈\nكشف مبيعات", () => Guard("reports", () => new ReportForm().ShowDialog()));
         Controls.Add(tools); tools.BringToFront();
 
         var big = new TableLayoutPanel { Dock = DockStyle.Top, Height = 92, Padding = new Padding(4), ColumnCount = 2, RowCount = 1, RightToLeft = RightToLeft.Yes };
@@ -274,8 +280,8 @@ class MainForm : Form
         big.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
         var pos = new Button { Text = "نقطة بيع", Image = CircleIcon(Color.FromArgb(31,168,74)), TextImageRelation = TextImageRelation.ImageBeforeText, Dock = DockStyle.Fill, Margin = new Padding(3), Font = new Font("Segoe UI", 20, FontStyle.Bold), BackColor = Color.White };
         var ret = new Button { Text = "نقطة ترجيع", Image = CircleIcon(Color.FromArgb(224,32,32)), TextImageRelation = TextImageRelation.ImageBeforeText, Dock = DockStyle.Fill, Margin = new Padding(3), Font = new Font("Segoe UI", 20, FontStyle.Bold), BackColor = Color.White };
-        pos.Click += (s, e) => { new PosForm("نقطة بيع").ShowDialog(); RefreshCash(); };
-        ret.Click += (s, e) => { new PosForm("ترجيع").ShowDialog(); RefreshCash(); };
+        pos.Click += (s, e) => { Guard("pos", () => new PosForm("نقطة بيع").ShowDialog()); RefreshCash(); };
+        ret.Click += (s, e) => { Guard("returns", () => new PosForm("ترجيع").ShowDialog()); RefreshCash(); };
         big.Controls.Add(pos, 0, 0); big.Controls.Add(ret, 1, 0);
         Controls.Add(big); big.BringToFront();
 
@@ -300,9 +306,9 @@ class MainForm : Form
         KeyPreview = true;
         KeyDown += (s, e) =>
         {
-            if (e.KeyCode == Keys.F12) new ItemForm().ShowDialog();
-            if (e.KeyCode == Keys.F1) new InvoiceForm("شراء").ShowDialog();
-            if (e.KeyCode == Keys.F2) new InvoiceForm("بيع").ShowDialog();
+            if (e.KeyCode == Keys.F12) Guard("items", () => new ItemForm().ShowDialog());
+            if (e.KeyCode == Keys.F1) Guard("purchase", () => new InvoiceForm("شراء").ShowDialog());
+            if (e.KeyCode == Keys.F2) Guard("sales", () => new InvoiceForm("بيع").ShowDialog());
             RefreshCash();
         };
         RefreshCash();

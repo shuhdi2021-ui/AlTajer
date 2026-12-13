@@ -334,6 +334,63 @@ Check("line-choice dialog: no auto selection, approve disabled until user select
     && formsSrc.Contains("Enabled = false")
     && formsSrc.Contains("ok.Enabled = list.SelectedIndex >= 0")
     && formsSrc.Contains("list.SelectedIndex < 0"));
+
+// ===== مراجعة نهائية شاملة: حالات إضافية =====
+Check("unknown invoice kind rejected", Throws(() =>
+    Db.CreateInvoice("نوع خاطئ", cashId, null, new() { new(item, "حليب", "قطعة", 1m, 1m, 5m, 0m) }, 0m, 0m, 5m, "")));
+Check("nonexistent item rejected", Throws(() =>
+    Db.CreateInvoice("بيع", cust, null, new() { new(999999, "وهمي", "قطعة", 1m, 1m, 5m, 0m) }, 0m, 0m, 5m, "")));
+Check("nonexistent customer rejected", Throws(() =>
+    Db.CreateInvoice("بيع", 999999, null, new() { new(item, "حليب", "قطعة", 1m, 1m, 5m, 0m) }, 0m, 0m, 5m, "")));
+Check("nonexistent supplier rejected", Throws(() =>
+    Db.CreateInvoice("شراء", null, 999999, new() { new(item, "حليب", "قطعة", 1m, 1m, 5m, 0m) }, 0m, 0m, 5m, "")));
+// بداية رقم الفاتورة من الإعدادات تُستخدم لمبيعات جديدة
+Db.SetSetting("invoice_prefix", "55");
+var prefixed = Db.CreateInvoice("نقطة بيع", cashId, null, new() { new(item, "حليب", "قطعة", 1m, 1m, 5m, 0m) }, 0m, 0m, 5m, "");
+Check("invoice_prefix setting applied to sales numbering", prefixed.number.StartsWith("55"));
+Db.SetSetting("invoice_prefix", "97");
+// كشف الحساب مرتب زمنياً: سند بتاريخ أقدم يظهر قبل فاتورة أحدث في الرصيد الجاري
+long custStmt = Db.Insert("INSERT INTO customers(name,type,opening_balance) VALUES('كشف زمني','قطاعي',0)");
+Db.Exec("INSERT INTO payments(account_kind,account_id,amount,method,doc_date,ref,direction) VALUES('عميل',$0,10,'نقدي','2026-01-01','سند قبض قديم','قبض')", custStmt);
+Db.Exec("INSERT INTO invoices(number,kind,doc_date,customer_id,total,net,paid,remaining) VALUES('970009999','بيع','2026-06-01',$0,30,30,0,30)", custStmt);
+var stmt = Db.Statement("عميل", custStmt);
+Check("statement chronological: old voucher before newer invoice, final = balance",
+    stmt.Count == 3 && stmt[1].desc.Contains("سند") && stmt[1].balance == -10m
+    && stmt[2].balance == 20m && Db.CustBalance(custStmt) == 20m);
+// كلمات المرور: دخول قديم نصي يُرقّى لمجزأة، وخاطئ مرفوض، ومعطّل معروف
+Db.Exec("INSERT INTO users(name,password,role,permissions,active) VALUES('كاشير اختبار','secret','الكاشير','pos,returns,print',1)");
+var login1 = Db.Login("كاشير اختبار", "secret");
+string storedPw = Db.Table("SELECT password FROM users WHERE name='كاشير اختبار'").Rows[0][0].ToString();
+Check("legacy plaintext password login works and upgrades to hash",
+    login1 is { active: true } && storedPw.StartsWith("sha256:") && !storedPw.Contains("secret"));
+Check("hashed password login still works, wrong rejected",
+    Db.Login("كاشير اختبار", "secret") != null && Db.Login("كاشير اختبار", "wrong") == null);
+Db.Exec("UPDATE users SET active=0 WHERE name='كاشير اختبار'");
+Check("disabled user login flagged inactive", Db.Login("كاشير اختبار", "secret") is { active: false });
+// النسخ الاحتياطي والاستعادة: ملف SQLite غريب مرفوض، ونسخة سليمة تُستعاد
+string bkPath = Path.Combine(testDir, "backup-test.db");
+Db.Backup(bkPath);
+Check("backup file created", File.Exists(bkPath) && new FileInfo(bkPath).Length > 0);
+string foreignPath = Path.Combine(testDir, "foreign.db");
+using (var fc = new Microsoft.Data.Sqlite.SqliteConnection($"Data Source={foreignPath}"))
+{ fc.Open(); using var cmd = fc.CreateCommand(); cmd.CommandText = "CREATE TABLE x(a)"; cmd.ExecuteNonQuery(); }
+Microsoft.Data.Sqlite.SqliteConnection.ClearAllPools();
+Check("restore rejects foreign sqlite file", Throws(() => Db.Restore(foreignPath)));
+decimal stockBeforeRestore = Db.ScalarDec("SELECT qty FROM stock_balances WHERE item_id=$0", item);
+Db.Restore(bkPath);
+Check("restore valid backup preserves data",
+    Db.ScalarDec("SELECT qty FROM stock_balances WHERE item_id=$0", item) == stockBeforeRestore);
+// صلاحيات: فحص المصدر أن كل مداخل الشاشة الرئيسية والاختصارات محروسة
+string progSrc = File.ReadAllText(Path.Combine(Path.GetDirectoryName(formsPath), "Program.cs"));
+string kbSrc = File.ReadAllText(Path.Combine(Path.GetDirectoryName(formsPath), "Keyboard.cs"));
+Check("main entries and shortcuts permission-guarded in source",
+    progSrc.Contains("Guard(\"pos\"") && progSrc.Contains("Guard(\"returns\"")
+    && progSrc.Contains("Guard(\"purchase\"") && kbSrc.Contains("Guard(\"settings\")")
+    && kbSrc.Contains("Guard(\"users\")") && kbSrc.Contains("Guard(\"vouchers\")"));
+Check("purchase-return UI entry exists (supplier invoice form)",
+    progSrc.Contains("إرجاع شراء") && formsSrc.Contains("kind is \"شراء\" or \"إرجاع شراء\""));
+Check("print pagination and configured printer in source",
+    progSrc.Contains("e.HasMorePages") && progSrc.Contains("thermal_printer"));
 // إعادة تشغيل على نفس القاعدة المؤقتة بمعرّفات متغيرة
 decimal stockItemBefore = Db.ScalarDec("SELECT qty FROM stock_balances WHERE item_id=$0", item);
 decimal custBalBefore = Db.CustBalance(cust);

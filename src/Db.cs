@@ -204,25 +204,27 @@ public static class Db
             : ScalarDec("SELECT opening_balance FROM suppliers WHERE id=$0", id);
         rows.Add(("", "رصيد افتتاحي", bal > 0 ? bal : 0m, bal < 0 ? -bal : 0m, bal));
         string col = accountKind == "عميل" ? "customer_id" : "supplier_id";
-        var inv = Table($"SELECT doc_date,number,kind,remaining FROM invoices WHERE {col}=$0 ORDER BY doc_date,id", id);
-        foreach (DataRow r in inv.Rows)
+        // الحركات مرتبة زمنياً مدمجة (فواتير وسندات معاً) حتى يصح الرصيد الجاري في كل سطر
+        var moves = new List<(string date, long seq, string desc, decimal delta)>();
+        foreach (DataRow r in Table($"SELECT id,doc_date,number,kind,remaining FROM invoices WHERE {col}=$0", id).Rows)
         {
             decimal rem = Dec(r["remaining"]); string kind = r["kind"].ToString();
             bool debit = kind is "بيع" or "نقطة بيع" or "شراء";
-            bal = Money(bal + (debit ? rem : -rem));
-            rows.Add((r["doc_date"].ToString(), kind + " " + r["number"],
-                debit ? rem : 0m, debit ? 0m : rem, bal));
+            moves.Add((r["doc_date"].ToString(), Convert.ToInt64(r["id"]),
+                kind + " " + r["number"], debit ? rem : -rem));
         }
-        var vch = Table(@"SELECT doc_date,ref,amount,direction FROM payments
-            WHERE account_kind=$0 AND account_id=$1 AND ref LIKE 'سند%' ORDER BY doc_date,id", accountKind, id);
-        foreach (DataRow r in vch.Rows)
+        foreach (DataRow r in Table(@"SELECT id,doc_date,ref,amount,direction FROM payments
+            WHERE account_kind=$0 AND account_id=$1 AND ref LIKE 'سند%'", accountKind, id).Rows)
         {
             decimal amt = Dec(r["amount"]);
-            // قبض من عميل / صرف لمورد ينقّص الرصيد، والعكس يزيده
             bool reduces = (accountKind == "عميل") == (r["direction"].ToString() == "قبض");
-            bal = Money(bal + (reduces ? -amt : amt));
-            rows.Add((r["doc_date"].ToString(), r["ref"].ToString(),
-                reduces ? 0m : amt, reduces ? amt : 0m, bal));
+            moves.Add((r["doc_date"].ToString(), Convert.ToInt64(r["id"]) + 1000000000L,
+                r["ref"].ToString(), reduces ? -amt : amt));
+        }
+        foreach (var m in moves.OrderBy(m => m.date).ThenBy(m => m.seq))
+        {
+            bal = Money(bal + m.delta);
+            rows.Add((m.date, m.desc, m.delta > 0 ? m.delta : 0m, m.delta < 0 ? -m.delta : 0m, bal));
         }
         return rows;
     }
@@ -340,12 +342,21 @@ public static class Db
       // فلا يستطيع مرتجعان متزامنان تجاوز الكمية المباعة معاً.
       lock (InvoiceLock)
       {
+        if (kind is not ("شراء" or "بيع" or "نقطة بيع" or "ترجيع" or "إرجاع شراء"))
+            throw new Exception("نوع فاتورة غير صحيح: " + kind);
         if (!PayMethods.Contains(payMethod)) throw new Exception("طريقة الدفع غير صحيحة");
         if (payMethod == "آجل" && paid != 0)
             throw new Exception("الدفع الآجل يعني بلا مدفوع الآن؛ اجعل المدفوع صفراً أو اختر طريقة دفع أخرى");
         Exec("BEGIN IMMEDIATE");
         try {
         var calc = CalcInvoice(lines, discount, discountPct, paid);
+        foreach (var l in lines)
+            if (Scalar("SELECT COUNT(*) FROM items WHERE id=$0", l.ItemId) == 0)
+                throw new Exception("صنف غير موجود في الفاتورة: " + l.Name);
+        if (custId != null && Scalar("SELECT COUNT(*) FROM customers WHERE id=$0", custId.Value) == 0)
+            throw new Exception("العميل المحدد غير موجود");
+        if (supId != null && Scalar("SELECT COUNT(*) FROM suppliers WHERE id=$0", supId.Value) == 0)
+            throw new Exception("المورد المحدد غير موجود");
         // تجميع الأسطر المكررة قبل فحص المخزون
         if (kind == "بيع" || kind == "نقطة بيع" || kind == "إرجاع شراء")
             foreach (var g in lines.GroupBy(l => l.ItemId))
@@ -397,9 +408,11 @@ public static class Db
         if (kind == "بيع" || kind == "نقطة بيع")
             foreach (var l in lines)
                 costTotal += Money(l.Qty * l.Pack * ScalarDec("SELECT cost FROM items WHERE id=$0", l.ItemId));
-        string prefix = kind switch { "شراء" => "91", "ترجيع" => "93", "إرجاع شراء" => "92", _ => "97" };
+        string salesPrefix = new string((GetSetting("invoice_prefix") ?? "").Where(char.IsDigit).ToArray());
+        if (salesPrefix.Length < 2) salesPrefix = "97";
+        string prefix = kind switch { "شراء" => "91", "ترجيع" => "93", "إرجاع شراء" => "92", _ => salesPrefix };
         string number = prefix + (ScalarLong(
-            "SELECT COALESCE(MAX(CAST(substr(number,3) AS INTEGER)),0) FROM invoices WHERE number LIKE $0", prefix + "%") + 1).ToString("D7");
+            "SELECT COALESCE(MAX(CAST(substr(number,$1) AS INTEGER)),0) FROM invoices WHERE number LIKE $0", prefix + "%", prefix.Length + 1) + 1).ToString("D7");
         string today = DateTime.Today.ToString("yyyy-MM-dd");
         long invId = Insert(@"INSERT INTO invoices(number,kind,doc_date,customer_id,supplier_id,warehouse_id,
             total,discount,discount_pct,net,paid,remaining,cost_total,notes,user_name,tax_amount,tax_pct_applied)
@@ -455,6 +468,26 @@ public static class Db
       }
     }
 
+    // كلمات المرور مجزأة SHA-256 مع ملح باسم المستخدم؛ القديمة النصية تُرقّى عند أول دخول ناجح
+    public static string HashPassword(string user, string pass)
+    {
+        using var sha = System.Security.Cryptography.SHA256.Create();
+        return "sha256:" + Convert.ToHexString(sha.ComputeHash(
+            System.Text.Encoding.UTF8.GetBytes(user + "\u001f" + pass)));
+    }
+    // يعيد (الصلاحيات، مفعّل) أو null إن بيانات الدخول غير صحيحة
+    public static (string perms, bool active)? Login(string user, string pass)
+    {
+        var dt = Table("SELECT password,permissions,active FROM users WHERE name=$0", user);
+        if (dt.Rows.Count == 0) return null;
+        string stored = dt.Rows[0]["password"]?.ToString() ?? "";
+        bool ok = stored == HashPassword(user, pass) || stored == pass;
+        if (!ok) return null;
+        if (stored == pass) // ترقية كلمة مرور قديمة نصية فوراً
+            Exec("UPDATE users SET password=$0 WHERE name=$1", HashPassword(user, pass), user);
+        return (dt.Rows[0]["permissions"]?.ToString() ?? "",
+            Convert.ToInt64(dt.Rows[0]["active"]) == 1);
+    }
     public static string CurrentUser = "مدير";
     public static string CurrentPerms = "*";
     public static bool Can(string perm) =>
@@ -479,10 +512,14 @@ public static class Db
             using var c = test.CreateCommand(); c.CommandText = "PRAGMA integrity_check";
             if (c.ExecuteScalar()?.ToString() != "ok")
                 throw new Exception("الملف المختار ليس نسخة احتياطية سليمة");
+            c.CommandText = @"SELECT COUNT(*) FROM sqlite_master WHERE type='table'
+                AND name IN('users','items','customers','suppliers','invoices','invoice_lines','payments','settings')";
+            if (Convert.ToInt64(c.ExecuteScalar()) < 8)
+                throw new Exception("الملف المختار ليس نسخة احتياطية من منظومة التاجر");
         }
-        conn.Close();
+        conn.Close(); SqliteConnection.ClearAllPools();
         File.Copy(path, DbPath, true);
-        conn = new SqliteConnection($"Data Source={DbPath}"); conn.Open(); Exec("PRAGMA busy_timeout=5000");
+        Init(DirPath); // إعادة فتح + ترحيلات آمنة لأي مخطط أقدم
         Audit("استعادة نسخة احتياطية", path);
     }
     const string Schema = @"

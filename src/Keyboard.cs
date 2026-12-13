@@ -47,6 +47,13 @@ static class Keyboard
         var b = All(f).OfType<Button>().FirstOrDefault(x => x.Text.Contains(contains) && x.Enabled);
         b?.PerformClick();
     }
+    static bool Guard(string perm)
+    {
+        if (Db.Can(perm)) return true;
+        MessageBox.Show("ليس لديك صلاحية الوصول إلى هذه الوظيفة", "الصلاحيات",
+            MessageBoxButtons.OK, MessageBoxIcon.Warning);
+        return false;
+    }
     static void Handle(Form f, KeyEventArgs e)
     {
         string type = f.GetType().Name;
@@ -62,18 +69,18 @@ static class Keyboard
         {
             switch (e.KeyCode)
             {
-                case Keys.F1: new InvoiceForm("شراء").ShowDialog(); break;
-                case Keys.F2: new InvoiceForm("بيع").ShowDialog(); break;
-                case Keys.F3: new ReportForm().ShowDialog(); break;
-                case Keys.F4: new CustomerForm().ShowDialog(); break;
-                case Keys.F5: new PosForm("نقطة بيع").ShowDialog(); break;
-                case Keys.F6: new PosForm("ترجيع").ShowDialog(); break;
-                case Keys.F7: new ExpenseForm().ShowDialog(); break;
-                case Keys.F8: new VoucherForm().ShowDialog(); break;
-                case Keys.F9: new ReportForm().ShowDialog(); break;
-                case Keys.F10: new SettingsForm().ShowDialog(); break;
-                case Keys.F11: new UsersForm().ShowDialog(); break;
-                case Keys.F12: new ItemForm().ShowDialog(); break;
+                case Keys.F1: if (Guard("purchase")) new InvoiceForm("شراء").ShowDialog(); break;
+                case Keys.F2: if (Guard("sales")) new InvoiceForm("بيع").ShowDialog(); break;
+                case Keys.F3: if (Guard("reports")) new ReportForm().ShowDialog(); break;
+                case Keys.F4: if (Guard("customers")) new CustomerForm().ShowDialog(); break;
+                case Keys.F5: if (Guard("pos")) new PosForm("نقطة بيع").ShowDialog(); break;
+                case Keys.F6: if (Guard("returns")) new PosForm("ترجيع").ShowDialog(); break;
+                case Keys.F7: if (Guard("expenses")) new ExpenseForm().ShowDialog(); break;
+                case Keys.F8: if (Guard("vouchers")) new VoucherForm().ShowDialog(); break;
+                case Keys.F9: if (Guard("reports")) new ReportForm().ShowDialog(); break;
+                case Keys.F10: if (Guard("settings")) new SettingsForm().ShowDialog(); break;
+                case Keys.F11: if (Guard("users")) new UsersForm().ShowDialog(); break;
+                case Keys.F12: if (Guard("items")) new ItemForm().ShowDialog(); break;
                 default: handled = false; break;
             }
         }

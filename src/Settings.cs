@@ -115,11 +115,19 @@ class UsersForm : Form
         right.Controls.Add(Lay.WithSide(Lay.Fields(("اسم المستخدم", name), ("كلمة المرور", pass), ("الدور", role)), Lay.SideButtons(
             ("➕ إضافة/تعديل", (s, e) =>
             {
-                if (name.Text == "مدير") { MessageBox.Show("حساب المدير الرئيسي محمي"); return; }
+                if (name.Text.Trim() == "") { MessageBox.Show("اكتب اسم المستخدم"); return; }
+                if (name.Text.Trim() == "مدير") { MessageBox.Show("حساب المدير الرئيسي محمي"); return; }
+                bool exists = Db.Scalar("SELECT COUNT(*) FROM users WHERE name=$0", name.Text.Trim()) > 0;
+                if (!exists && pass.Text == "") { MessageBox.Show("اكتب كلمة مرور للمستخدم الجديد"); return; }
                 string perms = string.Join(",", checks.Where(kv => kv.Value.Checked).Select(kv => kv.Key));
-                Db.Exec(@"INSERT INTO users(name,password,role,permissions,active) VALUES($0,$1,$2,$3,1)
-                    ON CONFLICT(name) DO UPDATE SET password=excluded.password,role=excluded.role,
-                    permissions=excluded.permissions,active=1", name.Text, pass.Text, role.Text, perms);
+                if (pass.Text == "") // تعديل بلا تغيير كلمة المرور الحالية
+                    Db.Exec(@"UPDATE users SET role=$0,permissions=$1,active=1 WHERE name=$2",
+                        role.Text, perms, name.Text.Trim());
+                else
+                    Db.Exec(@"INSERT INTO users(name,password,role,permissions,active) VALUES($0,$1,$2,$3,1)
+                        ON CONFLICT(name) DO UPDATE SET password=excluded.password,role=excluded.role,
+                        permissions=excluded.permissions,active=1",
+                        name.Text.Trim(), Db.HashPassword(name.Text.Trim(), pass.Text), role.Text, perms);
                 Db.Audit("إضافة/تعديل مستخدم", name.Text); LoadGrid();
             }),
             ("⛔ تعطيل", (s, e) => Toggle(0)),

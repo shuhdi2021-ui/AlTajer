@@ -100,7 +100,21 @@ class ItemForm : Form
                 Ui.PrintText("ملصق باركود", $"{dt.Rows[0]["name"]}\n||||| || |||||\n{dt.Rows[0]["barcode"]}\nالسعر {Convert.ToDouble(dt.Rows[0]["price_retail"]):0.000}", true);
             }))));
         grid = Ui.Grid(0, 0, 100, 100); grid.Dock = DockStyle.Bottom; grid.Height = 180;
-        grid.CellClick += (s, e) => { if (e.RowIndex >= 0) selId = Convert.ToInt64(grid.Rows[e.RowIndex].Cells[0].Value); };
+        grid.CellClick += (s, e) =>
+        {
+            if (e.RowIndex < 0) return;
+            selId = Convert.ToInt64(grid.Rows[e.RowIndex].Cells[0].Value);
+            var dt = Db.Table("SELECT * FROM items WHERE id=$0", selId);
+            if (dt.Rows.Count == 0) return;
+            var r = dt.Rows[0];
+            code.Text = r["code"]?.ToString() ?? ""; name.Text = r["name"]?.ToString() ?? "";
+            alt.Text = r["alt_name"]?.ToString() ?? ""; barcode.Text = r["barcode"]?.ToString() ?? "";
+            unit.Text = r["base_unit"]?.ToString() ?? "قطعة";
+            cost.Text = Db.Dec(r["cost"]).ToString("0.000"); retail.Text = Db.Dec(r["price_retail"]).ToString("0.000");
+            w1.Text = Db.Dec(r["price_wholesale1"]).ToString("0.000"); w2.Text = Db.Dec(r["price_wholesale2"]).ToString("0.000");
+            profit.Text = Db.Dec(r["profit_pct"]).ToString("0.###"); min.Text = Db.Dec(r["min_qty"]).ToString("0.###");
+            retval.Text = Db.Dec(r["return_value"]).ToString("0.000");
+        };
         Controls.Add(top); Controls.Add(grid);
         LoadGrid();
     }
@@ -108,11 +122,27 @@ class ItemForm : Form
     {
         try
         {
-            long id = Db.Insert(@"INSERT INTO items(code,name,alt_name,base_unit,barcode,cost,price_retail,
-                price_wholesale1,price_wholesale2,profit_pct,min_qty,return_value,active)
-                VALUES($0,$1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,1)",
-                code.Text, name.Text, alt.Text, unit.Text, barcode.Text, Ui.NumD(cost), Ui.NumD(retail),
-                Ui.NumD(w1), Ui.NumD(w2), Ui.NumD(profit), Ui.NumD(min), Ui.NumD(retval));
+            if (name.Text.Trim() == "") { MessageBox.Show("اكتب اسم الصنف"); return; }
+            if (Ui.NumD(cost) < 0 || Ui.NumD(retail) < 0 || Ui.NumD(w1) < 0 || Ui.NumD(w2) < 0)
+            { MessageBox.Show("الأسعار والتكلفة لا تكون سالبة"); return; }
+            long id;
+            if (selId > 0 && Db.Scalar("SELECT COUNT(*) FROM items WHERE id=$0", selId) > 0)
+            {
+                Db.Exec(@"UPDATE items SET code=$0,name=$1,alt_name=$2,base_unit=$3,barcode=$4,cost=$5,
+                    price_retail=$6,price_wholesale1=$7,price_wholesale2=$8,profit_pct=$9,min_qty=$10,
+                    return_value=$11 WHERE id=$12",
+                    code.Text, name.Text.Trim(), alt.Text, unit.Text, barcode.Text, Ui.NumD(cost), Ui.NumD(retail),
+                    Ui.NumD(w1), Ui.NumD(w2), Ui.NumD(profit), Ui.NumD(min), Ui.NumD(retval), selId);
+                Db.Exec("DELETE FROM item_units WHERE item_id=$0", selId);
+                id = selId;
+            }
+            else
+                id = Db.Insert(@"INSERT INTO items(code,name,alt_name,base_unit,barcode,cost,price_retail,
+                    price_wholesale1,price_wholesale2,profit_pct,min_qty,return_value,active)
+                    VALUES($0,$1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,1)",
+                    code.Text, name.Text.Trim(), alt.Text, unit.Text, barcode.Text, Ui.NumD(cost), Ui.NumD(retail),
+                    Ui.NumD(w1), Ui.NumD(w2), Ui.NumD(profit), Ui.NumD(min), Ui.NumD(retval));
+            selId = id;
             Db.Exec("INSERT OR IGNORE INTO item_units(item_id,unit,barcode,pack_qty,sale_price) VALUES($0,$1,$2,1,$3)",
                 id, unit.Text, barcode.Text == "" ? null : barcode.Text, Ui.NumD(retail));
             if (subunit.Text != "")
@@ -125,10 +155,15 @@ class ItemForm : Form
     void Delete(object s, EventArgs e)
     {
         if (selId == 0) return;
-        if (Db.Scalar("SELECT COUNT(*) FROM invoice_lines WHERE item_id=$0", selId) > 0)
-        { MessageBox.Show("لا يمكن حذف صنف مستخدم في فواتير"); return; }
+        if (!Db.Can("delete")) { MessageBox.Show("ليس لديك صلاحية الحذف"); return; }
+        if (Db.Scalar("SELECT COUNT(*) FROM invoice_lines WHERE item_id=$0", selId) > 0
+            || Db.Scalar("SELECT COUNT(*) FROM stock_movements WHERE item_id=$0", selId) > 0)
+        { MessageBox.Show("لا يمكن حذف صنف له فواتير أو حركات مخزون"); return; }
+        if (MessageBox.Show("حذف هذا الصنف نهائياً؟", "تأكيد", MessageBoxButtons.YesNo,
+            MessageBoxIcon.Warning) != DialogResult.Yes) return;
         Db.Exec("DELETE FROM item_units WHERE item_id=$0", selId);
-        Db.Exec("DELETE FROM items WHERE id=$0", selId); LoadGrid();
+        Db.Exec("DELETE FROM stock_balances WHERE item_id=$0", selId);
+        Db.Exec("DELETE FROM items WHERE id=$0", selId); selId = 0; LoadGrid();
     }
     void LoadGrid()
     {
@@ -170,6 +205,7 @@ class CustomerForm : Form
             ("رصيد أول المدة", open), ("حد الائتمان", limit), ("ملاحظات", notes)), Lay.SideButtons(
             ("💾 حفظ عميل", (s, e) =>
             {
+                if (name.Text.Trim() == "") { MessageBox.Show("اكتب اسم العميل"); return; }
                 Db.Insert(@"INSERT INTO customers(name,type,phone,email,address,region,governorate,classification,
                     opening_balance,credit_limit,notes) VALUES($0,$1,$2,$3,$4,$5,$6,$7,$8,$9,$10)",
                     name.Text, type.Text, phone.Text, email.Text, address.Text, region.Text, gov.Text, cls.Text,
@@ -195,6 +231,7 @@ class CustomerForm : Form
         var supPanel = new Panel { Dock = DockStyle.Fill };
         supPanel.Controls.Add(Lay.WithSide(supFields, Lay.SideButtons(("💾 حفظ مورد", (s, e) =>
         {
+            if (sname.Text.Trim() == "") { MessageBox.Show("اكتب اسم المورد"); return; }
             Db.Insert("INSERT INTO suppliers(name,phone,opening_balance) VALUES($0,$1,$2)", sname.Text, sphone.Text, Ui.NumD(sopen));
             LoadGrid();
         }))));
@@ -234,7 +271,7 @@ class InvoiceForm : Form
         StartPosition = FormStartPosition.CenterScreen; WindowState = FormWindowState.Maximized;
         Font = new Font("Segoe UI", 11, FontStyle.Bold); BackColor = Color.FromArgb(233, 233, 233);
         party = new ComboBox { DropDownStyle = ComboBoxStyle.DropDownList };
-        foreach (DataRow r in Db.Table(kind == "شراء" ? "SELECT id,name FROM suppliers" : "SELECT id,name FROM customers").Rows)
+        foreach (DataRow r in Db.Table(kind is "شراء" or "إرجاع شراء" ? "SELECT id,name FROM suppliers" : "SELECT id,name FROM customers").Rows)
             party.Items.Add(new ComboItem(Convert.ToInt64(r["id"]), r["name"].ToString()));
         if (party.Items.Count > 0) party.SelectedIndex = 0;
         item = new ComboBox { DropDownStyle = ComboBoxStyle.DropDownList };
@@ -254,7 +291,7 @@ class InvoiceForm : Form
         split.Panel1.Controls.Add(grid);
         var right = new Panel { Dock = DockStyle.Fill };
         right.Controls.Add(Lay.WithSide(Lay.Fields(
-            (kind == "شراء" ? "المورد" : "العميل", party), ("الصنف", item), ("الوحدة", unit),
+            (kind is "شراء" or "إرجاع شراء" ? "المورد" : "العميل", party), ("الصنف", item), ("الوحدة", unit),
             ("الكمية", qty), ("السعر", price), ("خصم السطر ثابت", ldisc),
             ("خصم الفاتورة ثابت", disc), ("خصم %", dpct), ("المدفوع", paid), ("طريقة الدفع", payMethod), ("البيان", notes)), Lay.SideButtons(
             ("➕ إضافة سطر", (s, e) =>
@@ -288,7 +325,7 @@ class InvoiceForm : Form
     void UnitPrice()
     {
         if (item.SelectedItem is not ComboItem ci || unit.SelectedItem is not UnitItem ui) return;
-        price.Text = (kind == "شراء" ? Db.ScalarDec("SELECT cost FROM items WHERE id=$0", ci.Id) * ui.Pack : ui.Price).ToString("0.000");
+        price.Text = (kind is "شراء" or "إرجاع شراء" ? Db.ScalarDec("SELECT cost FROM items WHERE id=$0", ci.Id) * ui.Pack : ui.Price).ToString("0.000");
     }
     void Calc()
     {
@@ -311,7 +348,8 @@ class InvoiceForm : Form
         try
         {
             long? pid = party.SelectedItem is ComboItem ci ? ci.Id : null;
-            var r = Db.CreateInvoice(kind, kind == "شراء" ? null : pid, kind == "شراء" ? pid : null,
+            bool supplierKind = kind is "شراء" or "إرجاع شراء";
+            var r = Db.CreateInvoice(kind, supplierKind ? null : pid, supplierKind ? pid : null,
                 lines, Ui.NumD(disc), Ui.NumD(dpct), Ui.NumD(paid), notes.Text, payMethod.Text);
             MessageBox.Show($"تم ترحيل الفاتورة {r.number}\n" + (r.tax > 0 ? $"الضريبة {r.tax:0.000}\n" : "") + $"الصافي {r.net:0.000} — المتبقي {r.remaining:0.000} ✔");
             lines.Clear(); Calc();
@@ -520,7 +558,7 @@ class ExpenseForm : Form
         StartPosition = FormStartPosition.CenterScreen; WindowState = FormWindowState.Maximized;
         Font = new Font("Segoe UI", 11, FontStyle.Bold); BackColor = Color.FromArgb(233, 233, 233);
         date = new DateTimePicker { Format = DateTimePickerFormat.Custom, CustomFormat = "yyyy-MM-dd" }; type = Lay.Tb("إيجار"); amount = Lay.Tb();
-        method = Lay.Cb("نقدي", "آجل", "بطاقة", "شيك"); notes = Lay.Tb();
+        method = Lay.Cb("نقدي", "آجل", "بطاقة", "شيك", "تحويل"); notes = Lay.Tb();
         var top = new Panel { Dock = DockStyle.Top, Height = 230 };
         top.Controls.Add(Lay.WithSide(Lay.Fields(
             ("التاريخ", date), ("النوع", type), ("المبلغ", amount),
@@ -623,6 +661,11 @@ class SimpleForm : Form
         }
         top.Controls.Add(Lay.WithSide(fieldsPanel, Lay.SideButtons(("💾 حفظ", (s, e) =>
         {
+            foreach (var f in fields)
+                if (f.Item1 is "value" or "amount" or "bank_id"
+                    && !decimal.TryParse(boxes[f.Item1].Text, out _))
+                { MessageBox.Show("قيمة رقمية غير صحيحة: " + f.Item2); return; }
+            if (boxes[fields[0].Item1].Text.Trim() == "") { MessageBox.Show("ادخل " + fields[0].Item2); return; }
             var cols = string.Join(",", fields.Select(f => f.Item1));
             var marks = string.Join(",", fields.Select((f, i) => "$" + i));
             Db.Insert($"INSERT INTO {table}({cols}) VALUES({marks})",
